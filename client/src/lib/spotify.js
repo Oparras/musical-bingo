@@ -67,8 +67,8 @@ export function spotifyErrorMessage(status, data, kind = 'playlist') {
   }
   if (status === 404 && kind === 'playback') {
     return (
-      `${base}. No hay un dispositivo Spotify activo o el elegido se ha desconectado. ` +
-      'Abre Spotify en el móvil/altavoz, pon cualquier canción unos segundos, vuelve aquí y pulsa Actualizar dispositivos.'
+      `${base}. El dispositivo Spotify elegido ya no existe o se ha desconectado ` +
+      '(los IDs del reproductor web caducan al reconectar).'
     );
   }
   if (status === 404) {
@@ -96,7 +96,9 @@ async function spotifyFetch(token, url, context = '') {
     console.error('Spotify API error', response.status, url.split('?')[0], data);
     const path = new URL(url).pathname;
     const kind = path.startsWith('/v1/me/player') ? 'playback' : 'playlist';
-    throw new Error(`${context ? context + ' ' : ''}[${path}] ` + spotifyErrorMessage(response.status, data, kind));
+    const error = new Error(`${context ? context + ' ' : ''}[${path}] ` + spotifyErrorMessage(response.status, data, kind));
+    error.status = response.status;
+    throw error;
   }
   return data;
 }
@@ -175,10 +177,9 @@ export async function fetchPresetPlaylists(token) {
 
 // --- Spotify Connect devices / playback control ---------------------------
 // Listing devices needs user-read-playback-state; transfer/play/pause need
-// user-modify-playback-state. The Web Playback SDK alone only creates a
-// browser device: on iOS Safari it can report ready yet stay paused because
-// of autoplay rules, so the presenter must be able to target the phone app
-// or a Connect speaker explicitly instead.
+// user-modify-playback-state. Playback defaults to the Web Playback SDK
+// device in this browser (activateElement inside the click unlocks Safari);
+// the Connect selector is only a secondary, explicit alternative.
 async function spotifyPlayerRequest(token, path, { method = 'PUT', body } = {}) {
   const response = await fetch(`https://api.spotify.com${path}`, {
     method,
@@ -194,7 +195,9 @@ async function spotifyPlayerRequest(token, path, { method = 'PUT', body } = {}) 
   }
   if (!response.ok) {
     console.error('Spotify player API error', response.status, path.split('?')[0], data);
-    throw new Error(`[${path.split('?')[0]}] ` + spotifyErrorMessage(response.status, data, 'playback'));
+    const error = new Error(`[${path.split('?')[0]}] ` + spotifyErrorMessage(response.status, data, 'playback'));
+    error.status = response.status;
+    throw error;
   }
   return data;
 }

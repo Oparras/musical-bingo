@@ -35,13 +35,9 @@ const SPOTIFY_ACCESS_TOKEN_KEY = 'spotify_presenter_token';
 const SPOTIFY_REFRESH_TOKEN_KEY = 'spotify_presenter_refresh_token';
 const SPOTIFY_EXPIRES_AT_KEY = 'spotify_presenter_expires_at';
 const SPOTIFY_DEVICE_KEY = 'spotify_presenter_device_id';
-// iOS Safari can create a Web Playback SDK device yet keep it paused under
-// autoplay rules. On a phone, prefer the Spotify app / a Connect speaker;
-// the browser player remains available in the selector and is the desktop
-// default.
-const IS_IOS = /iPad|iPhone|iPod/.test(window.navigator.userAgent)
-  || (window.navigator.platform === 'MacIntel' && window.navigator.maxTouchPoints > 1);
-const IS_MOBILE_BROWSER = IS_IOS || /Android/i.test(window.navigator.userAgent);
+// Playback defaults to this browser (Safari on iPhone included), as it did
+// before the Connect selector existed. The selector stays as a secondary
+// option only when the presenter explicitly picks another device.
 
 // PKCE Helper Functions
 const generateRandomString = (length) => {
@@ -113,9 +109,9 @@ export default function PresenterDashboard() {
   const [spotifyExpiresAt, setSpotifyExpiresAt] = useState(null);
   const [deviceId, setDeviceId] = useState(null); // Web Playback SDK device
   const [playbackDevices, setPlaybackDevices] = useState([]);
-  const [selectedDeviceId, setSelectedDeviceId] = useState(
-    () => window.localStorage.getItem(SPOTIFY_DEVICE_KEY) || ''
-  );
+  // Never restore a persisted device id: Web Playback SDK ids are ephemeral
+  // and a stale one makes /me/player/play fail with 404 Device not found.
+  const [selectedDeviceId, setSelectedDeviceId] = useState('');
   const [devicesLoading, setDevicesLoading] = useState(false);
   const [deviceError, setDeviceError] = useState(null);
   const [isPlaying, setIsPlaying] = useState(false);
@@ -123,6 +119,10 @@ export default function PresenterDashboard() {
   const playerRef = useRef(null);
   const spotifyTokenRef = useRef(null);
   const selectedDeviceIdRef = useRef(selectedDeviceId);
+  const webDeviceIdRef = useRef(null);
+  const webPlayerReadyWaitersRef = useRef([]);
+  const userSelectedDeviceRef = useRef(false);
+  const userSelectedWebRef = useRef(false);
   const refreshTimeoutRef = useRef(null);
   const presenterSessionIdRef = useRef(ensurePresenterSessionId());
   const presenterVerifyAttemptedRef = useRef(false);
@@ -185,6 +185,13 @@ export default function PresenterDashboard() {
       try { playerRef.current.disconnect(); } catch { /* player ya desconectado */ }
       playerRef.current = null;
     }
+    window.localStorage.removeItem(SPOTIFY_DEVICE_KEY);
+    webDeviceIdRef.current = null;
+    userSelectedDeviceRef.current = false;
+    userSelectedWebRef.current = false;
+    selectedDeviceIdRef.current = '';
+    setSelectedDeviceId('');
+    webPlayerReadyWaitersRef.current.splice(0).forEach((resolve) => resolve(null));
     setSpotifyToken(null);
     setSpotifyExpiresAt(null);
     setDeviceId(null);
@@ -204,22 +211,12 @@ export default function PresenterDashboard() {
 
   useEffect(() => {
     selectedDeviceIdRef.current = selectedDeviceId;
-    if (selectedDeviceId) window.localStorage.setItem(SPOTIFY_DEVICE_KEY, selectedDeviceId);
   }, [selectedDeviceId]);
 
   const chooseDefaultDevice = useCallback((devices, webDeviceId) => {
     const usable = devices.filter((device) => !device.isRestricted);
-    const nonWeb = usable.filter((device) => device.id !== webDeviceId);
-    if (IS_MOBILE_BROWSER) {
-      return (
-        nonWeb.find((device) => device.isActive)
-        || nonWeb.find((device) => device.type === 'Smartphone')
-        || nonWeb.find((device) => ['Speaker', 'TV', 'AVR', 'STB'].includes(device.type))
-        || nonWeb[0]
-        || usable.find((device) => device.id === webDeviceId)
-        || null
-      );
-    }
+    // This browser first, on every platform. A phone/speaker is only used
+    // after an explicit choice in the selector.
     return (
       usable.find((device) => device.id === webDeviceId)
       || usable.find((device) => device.isActive)
@@ -266,7 +263,10 @@ export default function PresenterDashboard() {
       }
 
       const currentSelected = selectedDeviceIdRef.current;
-      if (!currentSelected || !devices.some((device) => device.id === currentSelected && !device.isRestricted)) {
+      const webDevice = devices.find((device) => device.id === deviceId && !device.isRestricted);
+      if (!userSelectedDeviceRef.current && webDevice) {
+        if (currentSelected !== webDevice.id) setSelectedDeviceId(webDevice.id);
+      } else if (!currentSelected || !devices.some((device) => device.id === currentSelected && !device.isRestricted)) {
         const fallback = chooseDefaultDevice(devices, deviceId);
         if (fallback) {
           if (currentSelected && fallback.id !== currentSelected) {
@@ -278,7 +278,6 @@ export default function PresenterDashboard() {
           setSelectedDeviceId(fallback.id);
         } else if (currentSelected) {
           setSelectedDeviceId('');
-          window.localStorage.removeItem(SPOTIFY_DEVICE_KEY);
         }
       }
       return devices;
@@ -503,76 +502,121 @@ export default function PresenterDashboard() {
   };
   // --------------------------------
 
-  // Initialize Spotify Web Playback SDK if we have a token
+  // Initialize the Spotify Web Playback SDK once per signed-in session.
+  // Depending on the token value here used to disconnect/recreate the
+  // player on every token refresh, invalidating the device_id the UI was
+  // still holding (404 Device not found on play). getOAuthToken reads the
+  // ref instead, so the same player survives refreshes.
+  const hasSpotifyToken = !!spotifyToken;
   useEffect(() => {
-    if (!spotifyToken) return;
+    if (!hasSpotifyToken) return undefined;
+    if (playerRef.current) return undefined;
 
     setPlayerLoading(true);
-    // Remove existing script if any to prevent duplicates during hot reloads
-    const existingScript = document.getElementById('spotify-player-script');
-    if (existingScript) existingScript.remove();
+    let cancelled = false;
 
-    const script = document.createElement('script');
-    script.id = 'spotify-player-script';
-    script.src = 'https://sdk.scdn.co/spotify-player.js';
-    script.async = true;
-    document.body.appendChild(script);
-
-    window.onSpotifyWebPlaybackSDKReady = () => {
+    const initPlayer = () => {
+      if (cancelled || playerRef.current || !window.Spotify?.Player) return;
       const player = new window.Spotify.Player({
         name: 'Musical Bingo Player',
-        getOAuthToken: cb => { cb(spotifyTokenRef.current); },
-        volume: 0.8
+        getOAuthToken: (cb) => { cb(spotifyTokenRef.current); },
+        volume: 0.8,
       });
+      playerRef.current = player;
 
       player.addListener('ready', ({ device_id }) => {
         console.log('Ready with Device ID', device_id);
+        webDeviceIdRef.current = device_id;
         setDeviceId(device_id);
         setPlayerLoading(false);
+        if (!userSelectedDeviceRef.current || userSelectedWebRef.current) {
+          selectedDeviceIdRef.current = device_id;
+          setSelectedDeviceId(device_id);
+        }
+        webPlayerReadyWaitersRef.current.splice(0).forEach((resolve) => resolve(device_id));
+        player.setVolume?.(0.8).catch(() => {});
       });
 
       player.addListener('not_ready', ({ device_id }) => {
         console.log('Device ID has gone offline', device_id);
+        // Drop the stale id everywhere so play never targets a dead device.
+        if (webDeviceIdRef.current === device_id) webDeviceIdRef.current = null;
         setDeviceId((current) => (current === device_id ? null : current));
+        if (selectedDeviceIdRef.current === device_id
+          && (!userSelectedDeviceRef.current || userSelectedWebRef.current)) {
+          selectedDeviceIdRef.current = '';
+          setSelectedDeviceId('');
+        }
+        setPlayerLoading(true);
+      });
+      player.addListener('player_state_changed', (state) => {
+        if (state) setIsPlaying(!state.paused);
       });
       player.addListener('autoplay_failed', () => {
         setIsPlaying(false);
         setSpotifyWarning(
-          'Safari ha bloqueado la reproducción automática en este navegador. '
-          + 'Elige tu móvil o un altavoz en el selector de dispositivo Spotify, o pulsa play/pausa.'
+          'Safari ha bloqueado la reproducción automática. '
+          + 'Pulsa el botón ▶ y la canción sonará en este navegador.'
         );
       });
       player.addListener('playback_error', ({ message }) => {
         console.error('Spotify playback error:', message);
         setIsPlaying(false);
-        setSpotifyWarning(`Spotify Web no pudo reproducir: ${message}. Prueba a elegir el móvil o un altavoz.`);
+        setSpotifyWarning(`Spotify Web no pudo reproducir en este navegador: ${message}. Pulsa ▶ para reintentarlo.`);
       });
 
-      player.addListener('initialization_error', ({ message }) => { console.error("Init err:", message); setPlayerLoading(false); setSpotifyWarning(`El reproductor web de Spotify no se pudo iniciar: ${message}. Puedes usar el móvil o un altavoz con el selector de dispositivo.`); });
-      player.addListener('authentication_error', async ({ message }) => { 
+      player.addListener('initialization_error', ({ message }) => { console.error("Init err:", message); setPlayerLoading(false); setSpotifyWarning(`El reproductor web de Spotify no se pudo iniciar: ${message}. Recarga la página o reconecta Spotify.`); });
+      player.addListener('authentication_error', async ({ message }) => {
         console.error("Auth err:", message);
-        setPlayerLoading(false);
         try {
           await refreshSpotifyToken();
           setSpotifyWarning('La sesión de Spotify se renovó automáticamente.');
         } catch (err) {
           console.error('Spotify token recovery failed:', err);
+          setPlayerLoading(false);
           clearSpotifySession();
           setSpotifyWarning('Spotify pidió volver a iniciar sesión, pero la sala sigue viva para que puedas reconectar.');
         }
       });
-      player.addListener('account_error', ({ message }) => { console.error("Account err:", message); setPlayerLoading(false); setSpotifyWarning(`Spotify rechazó el reproductor web: ${message}. Comprueba que la cuenta sea Premium o elige otro dispositivo.`); });
+      player.addListener('account_error', ({ message }) => { console.error("Account err:", message); setPlayerLoading(false); setSpotifyWarning(`Spotify rechazó el reproductor web: ${message}. Comprueba que la cuenta sea Premium.`); });
 
-      player.connect();
-      playerRef.current = player;
+      player.connect()
+        .then((success) => {
+          if (!success) {
+            setPlayerLoading(false);
+            setSpotifyWarning('Spotify Web no pudo conectar en este navegador. Pulsa ▶ para reintentarlo o reconecta Spotify.');
+          }
+        })
+        .catch((err) => {
+          console.error('Spotify player connect failed:', err);
+          setPlayerLoading(false);
+        });
     };
+
+    if (window.Spotify?.Player) {
+      // SDK already loaded (e.g. after reconnect): the ready callback will
+      // not fire again, so initialise directly instead of waiting forever.
+      initPlayer();
+    } else {
+      window.onSpotifyWebPlaybackSDKReady = initPlayer;
+      if (!document.getElementById('spotify-player-script')) {
+        const script = document.createElement('script');
+        script.id = 'spotify-player-script';
+        script.src = 'https://sdk.scdn.co/spotify-player.js';
+        script.async = true;
+        document.body.appendChild(script);
+      }
+    }
 
     return () => {
+      cancelled = true;
       if (playerRef.current) {
-        playerRef.current.disconnect();
+        try { playerRef.current.disconnect(); } catch { /* ya desconectado */ }
+        playerRef.current = null;
       }
+      webDeviceIdRef.current = null;
     };
-  }, [clearSpotifySession, refreshSpotifyToken, spotifyToken]);
+  }, [clearSpotifySession, hasSpotifyToken, refreshSpotifyToken]);
 
   // Supabase state. Disconnecting never destroys the room: on reload or
   // reconnect the presenter simply reads the same room back and verifies
@@ -672,20 +716,101 @@ export default function PresenterDashboard() {
     }
   };
 
-  const activateWebPlayer = useCallback(async () => {
-    // Must be called from the click handler on iOS: Safari only unlocks
-    // media playback during a user gesture.
+  const activateWebPlayer = useCallback(() => {
+    // Call activateElement synchronously inside the click handler: on iOS
+    // Safari the media element only unlocks during the user gesture, so
+    // this must not sit behind an await/RPC. Returns a promise callers can
+    // await later, before the actual play request.
     try {
-      await playerRef.current?.activateElement?.();
+      return Promise.resolve(playerRef.current?.activateElement?.()).catch((err) => {
+        console.warn('Spotify activateElement failed:', err);
+      });
     } catch (err) {
       console.warn('Spotify activateElement failed:', err);
+      return Promise.resolve();
     }
   }, []);
+
+  const waitForWebPlayerReady = useCallback((timeoutMs = 6000) => {
+    if (webDeviceIdRef.current) return Promise.resolve(webDeviceIdRef.current);
+    return new Promise((resolve) => {
+      const waiter = (deviceId) => {
+        window.clearTimeout(timer);
+        resolve(deviceId);
+      };
+      const timer = window.setTimeout(() => {
+        webPlayerReadyWaitersRef.current = webPlayerReadyWaitersRef.current.filter((item) => item !== waiter);
+        resolve(webDeviceIdRef.current);
+      }, timeoutMs);
+      webPlayerReadyWaitersRef.current.push(waiter);
+    });
+  }, []);
+
+  // Reconnect the SDK player to obtain a fresh device_id after Spotify
+  // reports the old one as gone (404 Device not found).
+  const reconnectWebPlayer = useCallback(async () => {
+    const player = playerRef.current;
+    if (!player) return null;
+    webDeviceIdRef.current = null;
+    setDeviceId(null);
+    try { player.disconnect(); } catch { /* ya desconectado */ }
+    await new Promise((resolve) => window.setTimeout(resolve, 300));
+    const readyPromise = waitForWebPlayerReady();
+    try {
+      await player.connect();
+    } catch (err) {
+      console.warn('Spotify player reconnect failed:', err);
+    }
+    return readyPromise;
+  }, [waitForWebPlayerReady]);
+
+  // Play a track in this browser: activate (already unlocked by the click),
+  // wait for a live SDK device, transfer playback to it so Spotify makes
+  // it the active Connect device, then play. On a stale-device 404,
+  // reconnect once for a fresh device_id and retry the whole sequence.
+  const playInBrowser = useCallback(async (uri, activationPromise) => {
+    const token = spotifyTokenRef.current;
+    if (!token) throw new Error('Inicia sesión en Spotify primero.');
+    await activationPromise;
+    let lastError = null;
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const webDeviceId = attempt === 0
+        ? await waitForWebPlayerReady()
+        : await reconnectWebPlayer();
+      if (!webDeviceId) {
+        lastError = new Error('El reproductor de Spotify en este navegador aún no está listo. Espera unos segundos y pulsa ▶.');
+        continue;
+      }
+      try {
+        await playerRef.current?.setVolume?.(0.8).catch(() => {});
+        await transferPlayback(token, webDeviceId, false);
+        await new Promise((resolve) => window.setTimeout(resolve, 350));
+        await playTrack(token, webDeviceId, uri);
+        if (!userSelectedDeviceRef.current || userSelectedWebRef.current) {
+          selectedDeviceIdRef.current = webDeviceId;
+          setSelectedDeviceId(webDeviceId);
+        }
+        return webDeviceId;
+      } catch (err) {
+        lastError = err;
+        const staleDevice = err?.status === 404 || /device not found/i.test(err?.message || '');
+        if (!staleDevice || attempt === 1) throw err;
+        console.warn('Spotify web device stale, reconnecting for a fresh device_id:', err);
+        if (webDeviceIdRef.current === webDeviceId) webDeviceIdRef.current = null;
+      }
+    }
+    throw lastError || new Error('Spotify no pudo reproducir en este navegador.');
+  }, [reconnectWebPlayer, waitForWebPlayerReady]);
 
   const handleSelectPlaybackDevice = async (event) => {
     const nextDeviceId = event.target.value;
     if (!nextDeviceId || !spotifyToken) return;
-    if (nextDeviceId === deviceId) await activateWebPlayer();
+    userSelectedDeviceRef.current = true;
+    userSelectedWebRef.current = nextDeviceId === webDeviceIdRef.current;
+    const activationPromise = nextDeviceId === webDeviceIdRef.current
+      ? activateWebPlayer()
+      : Promise.resolve();
+    await activationPromise;
     setSelectedDeviceId(nextDeviceId);
     selectedDeviceIdRef.current = nextDeviceId;
     setDeviceError(null);
@@ -693,20 +818,27 @@ export default function PresenterDashboard() {
     try {
       // Transfer wakes an idle phone/speaker. If a song is already drawn,
       // keep it playing on the new device; otherwise just make it active.
-      await transferPlayback(spotifyToken, nextDeviceId, !!currentSong);
-      if (currentSong?.uri) {
-        // Transfer can resume an older Spotify context, so explicitly
-        // start the bingo song on the chosen device.
-        await playTrack(spotifyToken, nextDeviceId, currentSong.uri);
+      if (currentSong?.uri && nextDeviceId === webDeviceIdRef.current) {
+        await playInBrowser(currentSong.uri, activationPromise);
         setIsPlaying(true);
+      } else {
+        await transferPlayback(spotifyToken, nextDeviceId, !!currentSong);
+        if (currentSong?.uri) {
+          // Transfer can resume an older Spotify context, so explicitly
+          // start the bingo song on the chosen device.
+          await playTrack(spotifyToken, nextDeviceId, currentSong.uri);
+          setIsPlaying(true);
+        }
       }
       setSpotifyWarning(null);
     } catch (err) {
       console.error('Spotify transfer failed:', err);
       setIsPlaying(false);
       setSpotifyWarning(
-        `No se pudo pasar la reproducción a ${device?.name || 'ese dispositivo'}: ${err.message} `
-        + 'Abre Spotify en ese dispositivo, pon una canción unos segundos y vuelve a elegirlo.'
+        nextDeviceId === webDeviceIdRef.current
+          ? `No se pudo reproducir en este navegador: ${err.message} Pulsa ▶ para reintentarlo.`
+          : `No se pudo pasar la reproducción a ${device?.name || 'ese dispositivo'}: ${err.message} `
+            + 'Abre Spotify en ese dispositivo, pon una canción unos segundos y vuelve a elegirlo.'
       );
     } finally {
       window.setTimeout(() => refreshPlaybackDevices({ quiet: true }), 700);
@@ -715,17 +847,36 @@ export default function PresenterDashboard() {
 
   const togglePlayback = async () => {
     if (!spotifyToken) return;
-    const targetDeviceId = selectedDeviceIdRef.current || deviceId || null;
+    // Default target is this browser; only an explicit selector choice
+    // sends playback to a phone/speaker instead.
+    const targetDeviceId = userSelectedDeviceRef.current
+      ? (selectedDeviceIdRef.current || webDeviceIdRef.current || null)
+      : (webDeviceIdRef.current || selectedDeviceIdRef.current || null);
+    const isBrowserTarget = !userSelectedDeviceRef.current
+      || userSelectedWebRef.current
+      || targetDeviceId === webDeviceIdRef.current;
+    // Unlock Safari playback synchronously in this click, before any await.
+    const activationPromise = isBrowserTarget ? activateWebPlayer() : Promise.resolve();
     try {
-      if (targetDeviceId && targetDeviceId === deviceId && playerRef.current) {
-        await activateWebPlayer();
-        await playerRef.current.togglePlay();
-        setIsPlaying((current) => !current);
-      } else if (isPlaying) {
-        await pausePlayback(spotifyToken, targetDeviceId);
+      if (isPlaying) {
+        if (isBrowserTarget && playerRef.current) {
+          await activationPromise;
+          await playerRef.current.pause();
+        } else {
+          await pausePlayback(spotifyToken, targetDeviceId);
+        }
         setIsPlaying(false);
+      } else if (currentSong?.uri && isBrowserTarget) {
+        // Do not togglePlay() an SDK player that may hold no track yet:
+        // transfer to this browser and start the drawn song explicitly.
+        await playInBrowser(currentSong.uri, activationPromise);
+        setIsPlaying(true);
       } else if (currentSong?.uri) {
         await playTrack(spotifyToken, targetDeviceId, currentSong.uri);
+        setIsPlaying(true);
+      } else if (isBrowserTarget && playerRef.current) {
+        await activationPromise;
+        await playerRef.current.resume();
         setIsPlaying(true);
       } else {
         await resumePlayback(spotifyToken, targetDeviceId);
@@ -734,7 +885,12 @@ export default function PresenterDashboard() {
       setSpotifyWarning(null);
     } catch (err) {
       console.error('Spotify toggle playback failed:', err);
-      setSpotifyWarning(`Spotify no pudo reproducir/pausar: ${err.message}`);
+      setIsPlaying(false);
+      setSpotifyWarning(
+        isBrowserTarget
+          ? `Spotify no pudo reproducir en este navegador: ${err.message} Pulsa ▶ para reintentarlo.`
+          : `Spotify no pudo reproducir/pausar: ${err.message}`
+      );
       refreshPlaybackDevices({ quiet: true });
     }
   };
@@ -745,7 +901,7 @@ export default function PresenterDashboard() {
     return (
       <div style={{ marginBottom: '1rem', textAlign: 'left' }}>
         <label htmlFor="spotify-device" style={{ display: 'block', marginBottom: '0.4rem', color: 'var(--text-muted)', fontSize: '0.9rem' }}>
-          🔊 Dispositivo Spotify donde sonará
+          🔊 Sonará en este navegador (o elige otro dispositivo)
         </label>
         <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
           <select
@@ -756,7 +912,7 @@ export default function PresenterDashboard() {
             style={{ flex: '1 1 220px', minWidth: 0, padding: '10px', borderRadius: '10px' }}
           >
             <option value="" disabled>
-              {devicesLoading ? 'Buscando dispositivos…' : 'Elige móvil, altavoz o este navegador'}
+              {devicesLoading ? 'Buscando dispositivos…' : 'Este navegador'}
             </option>
             {selectedDeviceId && !selected && (
               <option value={selectedDeviceId}>Dispositivo guardado no disponible</option>
@@ -788,7 +944,7 @@ export default function PresenterDashboard() {
         )}
         {!devicesLoading && playbackDevices.length === 0 && !deviceError && (
           <div style={{ marginTop: '0.4rem', color: '#fde68a', fontSize: '0.85rem' }}>
-            No se ve ningún dispositivo. Abre Spotify en el móvil o enciende el altavoz, pon una canción unos segundos y pulsa Actualizar dispositivos.
+            El reproductor de este navegador aún no está listo; espera unos segundos. No hace falta abrir Spotify en el móvil.
           </div>
         )}
         {deviceError && (
@@ -808,9 +964,15 @@ export default function PresenterDashboard() {
     const remaining = playlistTracks.filter(t => !playedSongs.find(ps => ps.id === t.id));
     if (remaining.length === 0) return alert('No more songs in playlist!');
 
-    const targetDeviceId = selectedDeviceIdRef.current || deviceId || null;
-    // Unlock the browser player synchronously inside this click on iOS.
-    if (targetDeviceId && targetDeviceId === deviceId) activateWebPlayer();
+    const targetDeviceId = userSelectedDeviceRef.current
+      ? (selectedDeviceIdRef.current || webDeviceIdRef.current || null)
+      : (webDeviceIdRef.current || selectedDeviceIdRef.current || null);
+    const isBrowserTarget = !userSelectedDeviceRef.current
+      || userSelectedWebRef.current
+      || targetDeviceId === webDeviceIdRef.current;
+    // Unlock the browser player synchronously inside this click on iOS,
+    // before the Supabase RPC await below loses the user gesture.
+    const activationPromise = isBrowserTarget ? activateWebPlayer() : Promise.resolve();
 
     const randomTrack = remaining[Math.floor(Math.random() * remaining.length)];
     setError(null);
@@ -820,19 +982,19 @@ export default function PresenterDashboard() {
       setPlayedSongs(room.playedSongs);
       if (randomTrack.uri && spotifyToken) {
         try {
-          if (targetDeviceId && targetDeviceId !== deviceId) {
-            // Wake/activate the chosen phone or speaker first; play with
-            // an explicit device_id then targets it even if another
-            // Connect device was active. If transfer fails, still try
-            // play: some idle devices accept play but not transfer.
+          if (isBrowserTarget) {
+            await playInBrowser(randomTrack.uri, activationPromise);
+          } else {
+            // Explicitly chosen phone/speaker: wake it first, then play
+            // with its device_id. If transfer fails, still try play.
             try {
               await transferPlayback(spotifyToken, targetDeviceId, false);
               await new Promise((resolve) => window.setTimeout(resolve, 350));
             } catch (transferErr) {
               console.warn('Spotify transfer before play failed, trying play:', transferErr);
             }
+            await playTrack(spotifyToken, targetDeviceId, randomTrack.uri);
           }
-          await playTrack(spotifyToken, targetDeviceId, randomTrack.uri);
           setIsPlaying(true);
           setSpotifyWarning(null);
         } catch (err) {
@@ -840,8 +1002,11 @@ export default function PresenterDashboard() {
           setIsPlaying(false);
           const target = playbackDevices.find((device) => device.id === targetDeviceId);
           setSpotifyWarning(
-            `La canción ya salió en el bingo, pero Spotify no la reprodujo en ${target?.name || 'el dispositivo activo'}: ${err.message} `
-            + 'Abre Spotify en el móvil/altavoz, pon una canción unos segundos, actualiza dispositivos y elígelo arriba.'
+            isBrowserTarget
+              ? `La canción ya salió en el bingo, pero Spotify no la reprodujo en este navegador: ${err.message} `
+                + 'Pulsa ▶ y sonará aquí.'
+              : `La canción ya salió en el bingo, pero Spotify no la reprodujo en ${target?.name || 'el dispositivo activo'}: ${err.message} `
+                + 'Abre Spotify en el móvil/altavoz, pon una canción unos segundos, actualiza dispositivos y elígelo arriba.'
           );
           refreshPlaybackDevices({ quiet: true });
         }
