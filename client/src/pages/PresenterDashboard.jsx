@@ -9,7 +9,7 @@ import {
   verifyPresenter,
 } from '../lib/gameApi';
 import { useRoomState } from '../lib/useRoomState';
-import { fetchPlaylist, fetchPresetPlaylists, playTrack } from '../lib/spotify';
+import { fetchCurrentUser, fetchPlaylist, fetchPresetPlaylists, playTrack } from '../lib/spotify';
 import { useNavigate } from 'react-router-dom';
 
 // Spotify Client ID (Hardcoded for frontend PKCE flow purely for the player)
@@ -106,6 +106,8 @@ export default function PresenterDashboard() {
   const [selectedPresetId, setSelectedPresetId] = useState('');
   const [presetPlaylists, setPresetPlaylists] = useState([]);
   const [presetLoading, setPresetLoading] = useState(false);
+  const [presetError, setPresetError] = useState(null);
+  const [spotifyUser, setSpotifyUser] = useState(null);
   const [gameState, setGameState] = useState('SETUP'); 
   const [players, setPlayers] = useState([]);
   const [playlist, setPlaylist] = useState(null);
@@ -161,6 +163,8 @@ export default function PresenterDashboard() {
     setDeviceId(null);
     setPlayerLoading(false);
     setPresetPlaylists([]);
+    setPresetError(null);
+    setSpotifyUser(null);
     setSelectedPresetId('');
   }, []);
 
@@ -302,14 +306,23 @@ export default function PresenterDashboard() {
     const loadPresetPlaylists = async () => {
       setPresetLoading(true);
       try {
-        const { playlists, error: presetError } = await fetchPresetPlaylists(spotifyToken);
-        setPresetPlaylists(playlists);
-        if (presetError) {
-          setError((currentError) => currentError || presetError);
+        const [me, presetResult] = await Promise.allSettled([
+          fetchCurrentUser(spotifyToken),
+          fetchPresetPlaylists(spotifyToken),
+        ]);
+        if (me.status === 'fulfilled') setSpotifyUser(me.value);
+        else console.error('Spotify /me error:', me.reason);
+        if (presetResult.status === 'fulfilled') {
+          setPresetPlaylists(presetResult.value.playlists);
+          // Error SOLO de presets: no va al banner principal ni bloquea
+          // crear sala con una playlist propia/manual.
+          setPresetError(presetResult.value.error || null);
+        } else {
+          throw presetResult.reason;
         }
       } catch (err) {
         console.error('Preset playlists load error:', err);
-        setError((currentError) => currentError || err.message || 'No se pudieron cargar las playlists predefinidas.');
+        setPresetError(err.message || 'No se pudieron cargar las playlists predefinidas.');
       } finally {
         setPresetLoading(false);
       }
@@ -599,6 +612,7 @@ export default function PresenterDashboard() {
         <h2>Configure Room</h2>
         {playerLoading && <div style={{ color: '#1DB954', marginBottom: '1rem' }}>Initializing Spotify Web Player...</div>}
         {deviceId && <div style={{ color: '#1DB954', marginBottom: '1rem' }}>✓ Spotify Premium Player Ready!</div>}
+        {spotifyUser && <div style={{ color: 'var(--text-muted)', marginBottom: '1rem', fontSize: '0.9rem' }}>Cuenta Spotify conectada: {spotifyUser.displayName}{spotifyUser.email ? ` (${spotifyUser.email})` : ''}{spotifyUser.product ? ` · ${spotifyUser.product}` : ''}</div>}
         {error && <div style={{ color: '#ff4d4d', marginBottom: '1rem', padding: '10px', background: 'rgba(255,0,0,0.1)', borderRadius: '8px' }}>{error}</div>}
         {spotifyToken && (
           <div style={{ display: 'flex', gap: '10px', flexWrap: 'wrap', marginBottom: '1rem' }}>
@@ -635,6 +649,11 @@ export default function PresenterDashboard() {
             O elige una playlist predefinida
           </label>
 
+          {presetError && (
+            <div style={{ color: '#fde68a', marginBottom: '1rem', padding: '10px', background: 'rgba(250,204,21,0.12)', borderRadius: '8px', fontSize: '0.9rem' }}>
+              Las predefinidas no se pudieron leer (suelen ser de otros usuarios/editoriales y Spotify las bloquea en modo desarrollo). Esto NO bloquea la sala: pega arriba la URL de una playlist tuya y pulsa Create Room. Detalle: {presetError}
+            </div>
+          )}
           {presetLoading ? (
             <div style={{ color: 'var(--text-muted)', marginBottom: '1rem' }}>
               Cargando playlists predefinidas...
@@ -650,7 +669,11 @@ export default function PresenterDashboard() {
                     key={preset.id}
                     type="button"
                     className={`preset-playlist-card${isSelected ? ' selected' : ''}`}
+                    disabled={preset.unavailable}
+                    title={preset.unavailableReason || ''}
+                    style={preset.unavailable ? { opacity: 0.55, cursor: 'not-allowed' } : undefined}
                     onClick={() => {
+                      if (preset.unavailable) return;
                       setSelectedPresetId(preset.id);
                       setPlaylistUrl(preset.url);
                       setError(null);
@@ -676,7 +699,7 @@ export default function PresenterDashboard() {
                         >
                           {tone.label}
                         </span>
-                        <span>{preset.trackCount} canciones</span>
+                        <span>{preset.unavailable ? 'No disponible en modo desarrollo' : `${preset.trackCount} canciones`}</span>
                       </div>
                     </div>
                   </button>

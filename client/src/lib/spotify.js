@@ -64,7 +64,13 @@ export function spotifyErrorMessage(status, data) {
   return base;
 }
 
-async function spotifyFetch(token, url) {
+export async function fetchCurrentUser(token) {
+  if (!token) return null;
+  const me = await spotifyFetch(token, 'https://api.spotify.com/v1/me');
+  return { id: me.id, displayName: me.display_name || me.id, email: me.email || null, product: me.product || null };
+}
+
+async function spotifyFetch(token, url, context = '') {
   const response = await fetch(url, { headers: { Authorization: `Bearer ${token}` } });
   const text = await response.text().catch(() => '');
   let data = {};
@@ -75,7 +81,8 @@ async function spotifyFetch(token, url) {
   }
   if (!response.ok) {
     console.error('Spotify API error', response.status, url.split('?')[0], data);
-    throw new Error(spotifyErrorMessage(response.status, data));
+    const path = new URL(url).pathname;
+    throw new Error(`${context ? context + ' ' : ''}[${path}] ` + spotifyErrorMessage(response.status, data));
   }
   return data;
 }
@@ -84,7 +91,7 @@ export async function fetchPlaylist(token, playlistId) {
   if (!token) throw new Error('Inicia sesión en Spotify primero.');
   const meta = await spotifyFetch(
     token,
-    `https://api.spotify.com/v1/playlists/${playlistId}?fields=name,description,images`
+    `https://api.spotify.com/v1/playlists/${playlistId}?fields=name,description,images,public,collaborative,owner(id,display_name)`, 'Playlist manual:'
   );
 
   const tracks = [];
@@ -92,7 +99,7 @@ export async function fetchPlaylist(token, playlistId) {
     `https://api.spotify.com/v1/playlists/${playlistId}/items?limit=100` +
     '&fields=items(item(id,name,artists,preview_url,album(images),uri,type,is_local)),next';
   while (nextUrl) {
-    const page = await spotifyFetch(token, nextUrl);
+    const page = await spotifyFetch(token, nextUrl, 'Canciones playlist manual:');
     (page.items || [])
       // Feb 2026 shape: entry.item; older shape: entry.track.
       .map((entry) => entry?.item || entry?.track)
@@ -108,7 +115,7 @@ export async function fetchPlaylist(token, playlistId) {
     nextUrl = page.next;
   }
 
-  return { name: meta.name, images: meta.images || [], tracks };
+  return { name: meta.name, images: meta.images || [], tracks, owner: meta.owner || null, isPublic: meta.public, collaborative: meta.collaborative };
 }
 
 // Returns { playlists, error }. Cards are always returned for every preset
@@ -120,7 +127,7 @@ export async function fetchPresetPlaylists(token) {
     PRESET_PLAYLISTS.map(async (preset) => {
       const meta = await spotifyFetch(
         token,
-        `https://api.spotify.com/v1/playlists/${preset.id}?fields=name,images,items(total)`
+        `https://api.spotify.com/v1/playlists/${preset.id}?fields=name,images,items(total),owner(id,display_name)`, 'Playlist predefinida:'
       );
       return {
         id: preset.id,
@@ -129,6 +136,8 @@ export async function fetchPresetPlaylists(token) {
         image: meta.images?.[0]?.url || null,
         // Feb 2026 shape: items.total; older shape: tracks.total.
         trackCount: meta.items?.total ?? meta.tracks?.total ?? 0,
+        owner: meta.owner || null,
+        unavailable: false,
       };
     })
   );
@@ -143,6 +152,8 @@ export async function fetchPresetPlaylists(token) {
       name: `Playlist predefinida ${index + 1}`,
       image: null,
       trackCount: 0,
+      unavailable: true,
+      unavailableReason: 'No disponible con app en modo desarrollo (playlist de otro usuario/editorial). Usa una playlist tuya arriba.',
     };
   });
   return { playlists, error: firstError ? firstError.message : null };
@@ -159,6 +170,6 @@ export async function playTrack(token, deviceId, uri) {
   });
   if (!response.ok && response.status !== 204) {
     const data = await response.json().catch(() => ({}));
-    throw new Error(spotifyErrorMessage(response.status, data));
+    throw new Error('[/v1/me/player/play] ' + spotifyErrorMessage(response.status, data));
   }
 }
