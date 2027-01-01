@@ -36,7 +36,7 @@ function mapTrack(track) {
 // The raw status/detail is kept so a 403 is diagnosable from a screenshot:
 // a non-allowlisted user, a playlist the account cannot read (private,
 // Spotify-owned/editorial) and a removed endpoint all surface as 403.
-export function spotifyErrorMessage(status, data) {
+export function spotifyErrorMessage(status, data, kind = 'playlist') {
   const detail =
     data?.error?.message ||
     data?.error_description ||
@@ -46,6 +46,13 @@ export function spotifyErrorMessage(status, data) {
   const base = detail
     ? `Spotify respondió ${status}: ${detail}`
     : `Spotify respondió ${status}`;
+  if (status === 403 && kind === 'playback') {
+    return (
+      `${base}. Spotify no deja controlar ese dispositivo: comprueba que la cuenta sea Premium, ` +
+      'que el dispositivo no esté restringido y pulsa Reconectar Spotify para conceder los permisos ' +
+      'de dispositivos/reproducción (user-read-playback-state y user-modify-playback-state).'
+    );
+  }
   if (status === 403) {
     return (
       `${base}. Revisa que la cuenta Spotify conectada sea la dueña de la app ` +
@@ -57,6 +64,12 @@ export function spotifyErrorMessage(status, data) {
   }
   if (status === 401) {
     return `${base}. La sesión de Spotify ha caducado: vuelve a iniciar sesión.`;
+  }
+  if (status === 404 && kind === 'playback') {
+    return (
+      `${base}. No hay un dispositivo Spotify activo o el elegido se ha desconectado. ` +
+      'Abre Spotify en el móvil/altavoz, pon cualquier canción unos segundos, vuelve aquí y pulsa Actualizar dispositivos.'
+    );
   }
   if (status === 404) {
     return `${base}. Playlist no encontrada o no accesible para esta cuenta.`;
@@ -82,7 +95,8 @@ async function spotifyFetch(token, url, context = '') {
   if (!response.ok) {
     console.error('Spotify API error', response.status, url.split('?')[0], data);
     const path = new URL(url).pathname;
-    throw new Error(`${context ? context + ' ' : ''}[${path}] ` + spotifyErrorMessage(response.status, data));
+    const kind = path.startsWith('/v1/me/player') ? 'playback' : 'playlist';
+    throw new Error(`${context ? context + ' ' : ''}[${path}] ` + spotifyErrorMessage(response.status, data, kind));
   }
   return data;
 }
@@ -159,17 +173,93 @@ export async function fetchPresetPlaylists(token) {
   return { playlists, error: firstError ? firstError.message : null };
 }
 
+// --- Spotify Connect devices / playback control ---------------------------
+// Listing devices needs user-read-playback-state; transfer/play/pause need
+// user-modify-playback-state. The Web Playback SDK alone only creates a
+// browser device: on iOS Safari it can report ready yet stay paused because
+// of autoplay rules, so the presenter must be able to target the phone app
+// or a Connect speaker explicitly instead.
+async function spotifyPlayerRequest(token, path, { method = 'PUT', body } = {}) {
+  const response = await fetch(`https://api.spotify.com${path}`, {
+    method,
+    headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  const text = await response.text().catch(() => '');
+  let data = {};
+  try {
+    data = text ? JSON.parse(text) : {};
+  } catch {
+    data = text ? { message: text.slice(0, 200) } : {};
+  }
+  if (!response.ok) {
+    console.error('Spotify player API error', response.status, path.split('?')[0], data);
+    throw new Error(`[${path.split('?')[0]}] ` + spotifyErrorMessage(response.status, data, 'playback'));
+  }
+  return data;
+}
+
+export async function fetchPlaybackDevices(token) {
+  if (!token) return [];
+  const data = await spotifyFetch(
+    token,
+    'https://api.spotify.com/v1/me/player/devices',
+    'Dispositivos Spotify:'
+  );
+  return (data.devices || [])
+    .filter((device) => device?.id)
+    .map((device) => ({
+      id: device.id,
+      name: device.name || 'Dispositivo Spotify',
+      type: device.type || 'Unknown',
+      isActive: !!device.is_active,
+      isPrivateSession: !!device.is_private_session,
+      isRestricted: !!device.is_restricted,
+      volumePercent: device.volume_percent ?? null,
+    }));
+}
+
+export async function fetchPlaybackState(token) {
+  if (!token) return null;
+  const response = await fetch('https://api.spotify.com/v1/me/player', {
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  if (response.status === 204) return null; // No active device/session.
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) {
+    throw new Error('[/v1/me/player] ' + spotifyErrorMessage(response.status, data, 'playback'));
+  }
+  return {
+    isPlaying: !!data.is_playing,
+    deviceId: data.device?.id || null,
+    trackUri: data.item?.uri || null,
+  };
+}
+
+export async function transferPlayback(token, deviceId, play = false) {
+  if (!deviceId) throw new Error('Elige primero un dispositivo Spotify.');
+  await spotifyPlayerRequest(token, '/v1/me/player', {
+    body: { device_ids: [deviceId], play: !!play },
+  });
+}
+
 export async function playTrack(token, deviceId, uri) {
   const endpoint = deviceId
-    ? `https://api.spotify.com/v1/me/player/play?device_id=${deviceId}`
-    : 'https://api.spotify.com/v1/me/player/play';
-  const response = await fetch(endpoint, {
-    method: 'PUT',
-    headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
-    body: JSON.stringify({ uris: [uri] }),
-  });
-  if (!response.ok && response.status !== 204) {
-    const data = await response.json().catch(() => ({}));
-    throw new Error('[/v1/me/player/play] ' + spotifyErrorMessage(response.status, data));
-  }
+    ? `/v1/me/player/play?device_id=${encodeURIComponent(deviceId)}`
+    : '/v1/me/player/play';
+  await spotifyPlayerRequest(token, endpoint, { body: { uris: [uri] } });
+}
+
+export async function resumePlayback(token, deviceId) {
+  const endpoint = deviceId
+    ? `/v1/me/player/play?device_id=${encodeURIComponent(deviceId)}`
+    : '/v1/me/player/play';
+  await spotifyPlayerRequest(token, endpoint, { body: {} });
+}
+
+export async function pausePlayback(token, deviceId) {
+  const endpoint = deviceId
+    ? `/v1/me/player/pause?device_id=${encodeURIComponent(deviceId)}`
+    : '/v1/me/player/pause';
+  await spotifyPlayerRequest(token, endpoint, { body: {} });
 }

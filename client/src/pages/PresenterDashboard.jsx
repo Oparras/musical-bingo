@@ -9,7 +9,17 @@ import {
   verifyPresenter,
 } from '../lib/gameApi';
 import { useRoomState } from '../lib/useRoomState';
-import { fetchCurrentUser, fetchPlaylist, fetchPresetPlaylists, playTrack } from '../lib/spotify';
+import {
+  fetchCurrentUser,
+  fetchPlaybackDevices,
+  fetchPlaybackState,
+  fetchPlaylist,
+  fetchPresetPlaylists,
+  pausePlayback,
+  playTrack,
+  resumePlayback,
+  transferPlayback,
+} from '../lib/spotify';
 import { useNavigate } from 'react-router-dom';
 
 // Spotify Client ID (Hardcoded for frontend PKCE flow purely for the player)
@@ -24,6 +34,14 @@ const PRESENTER_ROOM_KEY = 'bingo_presenter_room_id';
 const SPOTIFY_ACCESS_TOKEN_KEY = 'spotify_presenter_token';
 const SPOTIFY_REFRESH_TOKEN_KEY = 'spotify_presenter_refresh_token';
 const SPOTIFY_EXPIRES_AT_KEY = 'spotify_presenter_expires_at';
+const SPOTIFY_DEVICE_KEY = 'spotify_presenter_device_id';
+// iOS Safari can create a Web Playback SDK device yet keep it paused under
+// autoplay rules. On a phone, prefer the Spotify app / a Connect speaker;
+// the browser player remains available in the selector and is the desktop
+// default.
+const IS_IOS = /iPad|iPhone|iPod/.test(window.navigator.userAgent)
+  || (window.navigator.platform === 'MacIntel' && window.navigator.maxTouchPoints > 1);
+const IS_MOBILE_BROWSER = IS_IOS || /Android/i.test(window.navigator.userAgent);
 
 // PKCE Helper Functions
 const generateRandomString = (length) => {
@@ -93,9 +111,18 @@ export default function PresenterDashboard() {
 
   const [spotifyToken, setSpotifyToken] = useState(null);
   const [spotifyExpiresAt, setSpotifyExpiresAt] = useState(null);
-  const [deviceId, setDeviceId] = useState(null);
+  const [deviceId, setDeviceId] = useState(null); // Web Playback SDK device
+  const [playbackDevices, setPlaybackDevices] = useState([]);
+  const [selectedDeviceId, setSelectedDeviceId] = useState(
+    () => window.localStorage.getItem(SPOTIFY_DEVICE_KEY) || ''
+  );
+  const [devicesLoading, setDevicesLoading] = useState(false);
+  const [deviceError, setDeviceError] = useState(null);
+  const [isPlaying, setIsPlaying] = useState(false);
   const [playerLoading, setPlayerLoading] = useState(false);
   const playerRef = useRef(null);
+  const spotifyTokenRef = useRef(null);
+  const selectedDeviceIdRef = useRef(selectedDeviceId);
   const refreshTimeoutRef = useRef(null);
   const presenterSessionIdRef = useRef(ensurePresenterSessionId());
   const presenterVerifyAttemptedRef = useRef(false);
@@ -161,12 +188,123 @@ export default function PresenterDashboard() {
     setSpotifyToken(null);
     setSpotifyExpiresAt(null);
     setDeviceId(null);
+    setPlaybackDevices([]);
+    setDeviceError(null);
+    setIsPlaying(false);
     setPlayerLoading(false);
     setPresetPlaylists([]);
     setPresetError(null);
     setSpotifyUser(null);
     setSelectedPresetId('');
   }, []);
+
+  useEffect(() => {
+    spotifyTokenRef.current = spotifyToken;
+  }, [spotifyToken]);
+
+  useEffect(() => {
+    selectedDeviceIdRef.current = selectedDeviceId;
+    if (selectedDeviceId) window.localStorage.setItem(SPOTIFY_DEVICE_KEY, selectedDeviceId);
+  }, [selectedDeviceId]);
+
+  const chooseDefaultDevice = useCallback((devices, webDeviceId) => {
+    const usable = devices.filter((device) => !device.isRestricted);
+    const nonWeb = usable.filter((device) => device.id !== webDeviceId);
+    if (IS_MOBILE_BROWSER) {
+      return (
+        nonWeb.find((device) => device.isActive)
+        || nonWeb.find((device) => device.type === 'Smartphone')
+        || nonWeb.find((device) => ['Speaker', 'TV', 'AVR', 'STB'].includes(device.type))
+        || nonWeb[0]
+        || usable.find((device) => device.id === webDeviceId)
+        || null
+      );
+    }
+    return (
+      usable.find((device) => device.id === webDeviceId)
+      || usable.find((device) => device.isActive)
+      || usable[0]
+      || null
+    );
+  }, []);
+
+  const refreshPlaybackDevices = useCallback(async ({ quiet = false } = {}) => {
+    const token = spotifyTokenRef.current;
+    if (!token) return [];
+    if (!quiet) setDevicesLoading(true);
+    try {
+      const [devicesResult, stateResult] = await Promise.allSettled([
+        fetchPlaybackDevices(token),
+        fetchPlaybackState(token),
+      ]);
+      if (devicesResult.status === 'rejected') throw devicesResult.reason;
+
+      let devices = devicesResult.value;
+      // The SDK device is a real Connect device, but Spotify sometimes
+      // omits it from /devices until playback is transferred to it.
+      if (deviceId && !devices.some((device) => device.id === deviceId)) {
+        devices = [
+          ...devices,
+          {
+            id: deviceId,
+            name: 'Musical Bingo Player',
+            type: 'Computer',
+            isActive: false,
+            isPrivateSession: false,
+            isRestricted: false,
+            volumePercent: null,
+            isWebPlayer: true,
+          },
+        ];
+      }
+      devices = devices.map((device) => ({ ...device, isWebPlayer: device.id === deviceId }));
+      setPlaybackDevices(devices);
+      setDeviceError(null);
+
+      if (stateResult.status === 'fulfilled' && stateResult.value) {
+        setIsPlaying(stateResult.value.isPlaying);
+      }
+
+      const currentSelected = selectedDeviceIdRef.current;
+      if (!currentSelected || !devices.some((device) => device.id === currentSelected && !device.isRestricted)) {
+        const fallback = chooseDefaultDevice(devices, deviceId);
+        if (fallback) {
+          if (currentSelected && fallback.id !== currentSelected) {
+            setSpotifyWarning(
+              'El dispositivo Spotify elegido ya no está disponible; se ha seleccionado '
+              + `${fallback.name}. Puedes cambiarlo en el selector de dispositivo.`
+            );
+          }
+          setSelectedDeviceId(fallback.id);
+        } else if (currentSelected) {
+          setSelectedDeviceId('');
+          window.localStorage.removeItem(SPOTIFY_DEVICE_KEY);
+        }
+      }
+      return devices;
+    } catch (err) {
+      console.error('Spotify devices load error:', err);
+      setDeviceError(
+        `${err.message || 'No se pudieron cargar los dispositivos Spotify.'} `
+        + 'Si acabas de actualizar la app, pulsa Reconectar Spotify para conceder el permiso de dispositivos.'
+      );
+      return [];
+    } finally {
+      if (!quiet) setDevicesLoading(false);
+    }
+  }, [chooseDefaultDevice, deviceId]);
+
+  useEffect(() => {
+    if (!spotifyToken) return undefined;
+    refreshPlaybackDevices();
+    const interval = window.setInterval(() => refreshPlaybackDevices({ quiet: true }), 20000);
+    const onFocus = () => refreshPlaybackDevices({ quiet: true });
+    window.addEventListener('focus', onFocus);
+    return () => {
+      window.clearInterval(interval);
+      window.removeEventListener('focus', onFocus);
+    };
+  }, [refreshPlaybackDevices, spotifyToken]);
 
   const resetPresenterState = useCallback(() => {
     window.localStorage.removeItem(PRESENTER_ROOM_KEY);
@@ -340,7 +478,7 @@ export default function PresenterDashboard() {
     const hashed = await sha256(codeVerifier);
     const codeChallenge = base64encode(hashed);
 
-    const scope = 'streaming user-read-email user-read-private user-modify-playback-state playlist-read-private playlist-read-collaborative';
+    const scope = 'streaming user-read-email user-read-private user-read-playback-state user-read-currently-playing user-modify-playback-state playlist-read-private playlist-read-collaborative';
     const authUrl = new URL("https://accounts.spotify.com/authorize")
     
     authUrl.search = new URLSearchParams({
@@ -383,7 +521,7 @@ export default function PresenterDashboard() {
     window.onSpotifyWebPlaybackSDKReady = () => {
       const player = new window.Spotify.Player({
         name: 'Musical Bingo Player',
-        getOAuthToken: cb => { cb(spotifyToken); },
+        getOAuthToken: cb => { cb(spotifyTokenRef.current); },
         volume: 0.8
       });
 
@@ -395,9 +533,22 @@ export default function PresenterDashboard() {
 
       player.addListener('not_ready', ({ device_id }) => {
         console.log('Device ID has gone offline', device_id);
+        setDeviceId((current) => (current === device_id ? null : current));
+      });
+      player.addListener('autoplay_failed', () => {
+        setIsPlaying(false);
+        setSpotifyWarning(
+          'Safari ha bloqueado la reproducción automática en este navegador. '
+          + 'Elige tu móvil o un altavoz en el selector de dispositivo Spotify, o pulsa play/pausa.'
+        );
+      });
+      player.addListener('playback_error', ({ message }) => {
+        console.error('Spotify playback error:', message);
+        setIsPlaying(false);
+        setSpotifyWarning(`Spotify Web no pudo reproducir: ${message}. Prueba a elegir el móvil o un altavoz.`);
       });
 
-      player.addListener('initialization_error', ({ message }) => { console.error("Init err:", message); setPlayerLoading(false); });
+      player.addListener('initialization_error', ({ message }) => { console.error("Init err:", message); setPlayerLoading(false); setSpotifyWarning(`El reproductor web de Spotify no se pudo iniciar: ${message}. Puedes usar el móvil o un altavoz con el selector de dispositivo.`); });
       player.addListener('authentication_error', async ({ message }) => { 
         console.error("Auth err:", message);
         setPlayerLoading(false);
@@ -410,7 +561,7 @@ export default function PresenterDashboard() {
           setSpotifyWarning('Spotify pidió volver a iniciar sesión, pero la sala sigue viva para que puedas reconectar.');
         }
       });
-      player.addListener('account_error', ({ message }) => { console.error("Account err:", message); setPlayerLoading(false); });
+      player.addListener('account_error', ({ message }) => { console.error("Account err:", message); setPlayerLoading(false); setSpotifyWarning(`Spotify rechazó el reproductor web: ${message}. Comprueba que la cuenta sea Premium o elige otro dispositivo.`); });
 
       player.connect();
       playerRef.current = player;
@@ -521,10 +672,145 @@ export default function PresenterDashboard() {
     }
   };
 
+  const activateWebPlayer = useCallback(async () => {
+    // Must be called from the click handler on iOS: Safari only unlocks
+    // media playback during a user gesture.
+    try {
+      await playerRef.current?.activateElement?.();
+    } catch (err) {
+      console.warn('Spotify activateElement failed:', err);
+    }
+  }, []);
+
+  const handleSelectPlaybackDevice = async (event) => {
+    const nextDeviceId = event.target.value;
+    if (!nextDeviceId || !spotifyToken) return;
+    if (nextDeviceId === deviceId) await activateWebPlayer();
+    setSelectedDeviceId(nextDeviceId);
+    selectedDeviceIdRef.current = nextDeviceId;
+    setDeviceError(null);
+    const device = playbackDevices.find((item) => item.id === nextDeviceId);
+    try {
+      // Transfer wakes an idle phone/speaker. If a song is already drawn,
+      // keep it playing on the new device; otherwise just make it active.
+      await transferPlayback(spotifyToken, nextDeviceId, !!currentSong);
+      if (currentSong?.uri) {
+        // Transfer can resume an older Spotify context, so explicitly
+        // start the bingo song on the chosen device.
+        await playTrack(spotifyToken, nextDeviceId, currentSong.uri);
+        setIsPlaying(true);
+      }
+      setSpotifyWarning(null);
+    } catch (err) {
+      console.error('Spotify transfer failed:', err);
+      setIsPlaying(false);
+      setSpotifyWarning(
+        `No se pudo pasar la reproducción a ${device?.name || 'ese dispositivo'}: ${err.message} `
+        + 'Abre Spotify en ese dispositivo, pon una canción unos segundos y vuelve a elegirlo.'
+      );
+    } finally {
+      window.setTimeout(() => refreshPlaybackDevices({ quiet: true }), 700);
+    }
+  };
+
+  const togglePlayback = async () => {
+    if (!spotifyToken) return;
+    const targetDeviceId = selectedDeviceIdRef.current || deviceId || null;
+    try {
+      if (targetDeviceId && targetDeviceId === deviceId && playerRef.current) {
+        await activateWebPlayer();
+        await playerRef.current.togglePlay();
+        setIsPlaying((current) => !current);
+      } else if (isPlaying) {
+        await pausePlayback(spotifyToken, targetDeviceId);
+        setIsPlaying(false);
+      } else if (currentSong?.uri) {
+        await playTrack(spotifyToken, targetDeviceId, currentSong.uri);
+        setIsPlaying(true);
+      } else {
+        await resumePlayback(spotifyToken, targetDeviceId);
+        setIsPlaying(true);
+      }
+      setSpotifyWarning(null);
+    } catch (err) {
+      console.error('Spotify toggle playback failed:', err);
+      setSpotifyWarning(`Spotify no pudo reproducir/pausar: ${err.message}`);
+      refreshPlaybackDevices({ quiet: true });
+    }
+  };
+
+  const renderDeviceSelector = () => {
+    if (!spotifyToken) return null;
+    const selected = playbackDevices.find((device) => device.id === selectedDeviceId);
+    return (
+      <div style={{ marginBottom: '1rem', textAlign: 'left' }}>
+        <label htmlFor="spotify-device" style={{ display: 'block', marginBottom: '0.4rem', color: 'var(--text-muted)', fontSize: '0.9rem' }}>
+          🔊 Dispositivo Spotify donde sonará
+        </label>
+        <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+          <select
+            id="spotify-device"
+            value={selectedDeviceId || ''}
+            onChange={handleSelectPlaybackDevice}
+            disabled={devicesLoading && playbackDevices.length === 0}
+            style={{ flex: '1 1 220px', minWidth: 0, padding: '10px', borderRadius: '10px' }}
+          >
+            <option value="" disabled>
+              {devicesLoading ? 'Buscando dispositivos…' : 'Elige móvil, altavoz o este navegador'}
+            </option>
+            {selectedDeviceId && !selected && (
+              <option value={selectedDeviceId}>Dispositivo guardado no disponible</option>
+            )}
+            {playbackDevices.map((device) => (
+              <option key={device.id} value={device.id} disabled={device.isRestricted}>
+                {device.isWebPlayer ? '🌐 ' : device.type === 'Smartphone' ? '📱 ' : '🔊 '}
+                {device.name} ({device.type})
+                {device.isWebPlayer ? ' · este navegador' : ''}
+                {device.isActive ? ' · activo' : ''}
+                {device.isRestricted ? ' · restringido' : ''}
+              </option>
+            ))}
+          </select>
+          <button
+            type="button"
+            className="secondary"
+            onClick={() => refreshPlaybackDevices()}
+            disabled={devicesLoading}
+            style={{ padding: '10px 14px', fontSize: '0.85rem' }}
+          >
+            {devicesLoading ? 'Buscando…' : 'Actualizar dispositivos'}
+          </button>
+        </div>
+        {selected && (
+          <div style={{ marginTop: '0.4rem', color: '#1DB954', fontSize: '0.85rem' }}>
+            Sonará en: {selected.name}{selected.isWebPlayer ? ' (este navegador)' : ''}
+          </div>
+        )}
+        {!devicesLoading && playbackDevices.length === 0 && !deviceError && (
+          <div style={{ marginTop: '0.4rem', color: '#fde68a', fontSize: '0.85rem' }}>
+            No se ve ningún dispositivo. Abre Spotify en el móvil o enciende el altavoz, pon una canción unos segundos y pulsa Actualizar dispositivos.
+          </div>
+        )}
+        {deviceError && (
+          <div style={{ marginTop: '0.4rem', color: '#fecaca', fontSize: '0.85rem' }}>
+            {deviceError}{' '}
+            <button type="button" onClick={handleSpotifyLogin} style={{ background: '#1DB954', padding: '4px 10px', fontSize: '0.8rem' }}>
+              Reconectar Spotify
+            </button>
+          </div>
+        )}
+      </div>
+    );
+  };
+
   const playNextSong = async () => {
     if (!playlist) return;
     const remaining = playlistTracks.filter(t => !playedSongs.find(ps => ps.id === t.id));
     if (remaining.length === 0) return alert('No more songs in playlist!');
+
+    const targetDeviceId = selectedDeviceIdRef.current || deviceId || null;
+    // Unlock the browser player synchronously inside this click on iOS.
+    if (targetDeviceId && targetDeviceId === deviceId) activateWebPlayer();
 
     const randomTrack = remaining[Math.floor(Math.random() * remaining.length)];
     setError(null);
@@ -534,10 +820,30 @@ export default function PresenterDashboard() {
       setPlayedSongs(room.playedSongs);
       if (randomTrack.uri && spotifyToken) {
         try {
-          await playTrack(spotifyToken, deviceId, randomTrack.uri);
+          if (targetDeviceId && targetDeviceId !== deviceId) {
+            // Wake/activate the chosen phone or speaker first; play with
+            // an explicit device_id then targets it even if another
+            // Connect device was active. If transfer fails, still try
+            // play: some idle devices accept play but not transfer.
+            try {
+              await transferPlayback(spotifyToken, targetDeviceId, false);
+              await new Promise((resolve) => window.setTimeout(resolve, 350));
+            } catch (transferErr) {
+              console.warn('Spotify transfer before play failed, trying play:', transferErr);
+            }
+          }
+          await playTrack(spotifyToken, targetDeviceId, randomTrack.uri);
+          setIsPlaying(true);
+          setSpotifyWarning(null);
         } catch (err) {
           console.error('Playback command failed:', err);
-          setSpotifyWarning('La canción ya salió en el bingo, pero Spotify no la reprodujo. Revisa el dispositivo y pulsa play en Spotify.');
+          setIsPlaying(false);
+          const target = playbackDevices.find((device) => device.id === targetDeviceId);
+          setSpotifyWarning(
+            `La canción ya salió en el bingo, pero Spotify no la reprodujo en ${target?.name || 'el dispositivo activo'}: ${err.message} `
+            + 'Abre Spotify en el móvil/altavoz, pon una canción unos segundos, actualiza dispositivos y elígelo arriba.'
+          );
+          refreshPlaybackDevices({ quiet: true });
         }
       }
       refetchRoom();
@@ -613,6 +919,7 @@ export default function PresenterDashboard() {
         {playerLoading && <div style={{ color: '#1DB954', marginBottom: '1rem' }}>Initializing Spotify Web Player...</div>}
         {deviceId && <div style={{ color: '#1DB954', marginBottom: '1rem' }}>✓ Spotify Premium Player Ready!</div>}
         {spotifyUser && <div style={{ color: 'var(--text-muted)', marginBottom: '1rem', fontSize: '0.9rem' }}>Cuenta Spotify conectada: {spotifyUser.displayName}{spotifyUser.email ? ` (${spotifyUser.email})` : ''}{spotifyUser.product ? ` · ${spotifyUser.product}` : ''}</div>}
+        {renderDeviceSelector()}
         {error && <div style={{ color: '#ff4d4d', marginBottom: '1rem', padding: '10px', background: 'rgba(255,0,0,0.1)', borderRadius: '8px' }}>{error}</div>}
         {spotifyToken && (
           <div style={{ display: 'flex', gap: '10px', flexWrap: 'wrap', marginBottom: '1rem' }}>
@@ -729,6 +1036,7 @@ export default function PresenterDashboard() {
             <button type="button" className="secondary" onClick={handleDisconnectSpotify} style={{ padding: '8px 16px', fontSize: '0.85rem' }}>Desconectar Spotify</button>
           </div>
         )}
+        {renderDeviceSelector()}
         {spotifyWarning && (
           <div style={{ marginBottom: '1rem', padding: '12px', borderRadius: '12px', background: 'rgba(250, 204, 21, 0.12)', color: '#fde68a' }}>
             {spotifyWarning}
@@ -846,7 +1154,9 @@ export default function PresenterDashboard() {
                 
                 {spotifyToken && (
                   <div style={{ marginTop: '10px', fontSize: '0.8rem', color: '#1DB954' }}>
-                    {deviceId ? '🟢 Conectado a Spotify Web' : '📱 Controlando Spotify (Remoto)'}
+                    {playbackDevices.find((device) => device.id === selectedDeviceId)
+                      ? `🟢 Sonará en ${playbackDevices.find((device) => device.id === selectedDeviceId).name}`
+                      : deviceId ? '🟢 Conectado a Spotify Web' : '📱 Controlando Spotify (Remoto)'}
                   </div>
                 )}
               </>
@@ -859,14 +1169,15 @@ export default function PresenterDashboard() {
             )}
           </div>
 
+          {renderDeviceSelector()}
           <div style={{ display: 'flex', gap: '10px', flexShrink: 0 }}>
              <button onClick={playNextSong} style={{ flex: 1, padding: isMobile ? '15px' : '25px', fontSize: isMobile ? '1.1rem' : '1.7rem' }}>
               {currentSong ? '⏭ Siguiente Canción' : '▶ Empezar Juego'}
              </button>
              
              {/* Big play/pause button for Premium formats */}
-             {(deviceId && playerRef.current) && (
-                <button className="secondary" onClick={() => playerRef.current.togglePlay()} style={{ padding: isMobile ? '15px' : '20px', fontSize: '1.5rem' }}>⏯</button>
+             {spotifyToken && (
+                <button className="secondary" onClick={togglePlayback} aria-label={isPlaying ? 'Pausar Spotify' : 'Reproducir Spotify'} style={{ padding: isMobile ? '15px' : '20px', fontSize: '1.5rem' }}>{isPlaying ? '⏸' : '▶'}</button>
              )}
           </div>
         </div>
