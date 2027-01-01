@@ -1,6 +1,7 @@
 import React from 'react';
 import { BrowserRouter, Routes, Route, useLocation } from 'react-router-dom';
 import Home from './pages/Home';
+import { isSupabaseConfigured } from './lib/supabaseClient';
 
 import PresenterDashboard from './pages/PresenterDashboard';
 import PresenterScreen from './pages/PresenterScreen';
@@ -21,6 +22,11 @@ function AppRoutes() {
 
   return (
     <div className={isPresenterScreen ? 'app-container app-container--screen' : 'app-container'}>
+      {!isSupabaseConfigured && (
+        <div style={{ position: 'fixed', top: 0, left: 0, right: 0, zIndex: 99999, background: '#991b1b', color: 'white', textAlign: 'center', padding: '10px', fontWeight: 700 }}>
+          Falta configurar Supabase: VITE_SUPABASE_URL y VITE_SUPABASE_ANON_KEY.
+        </div>
+      )}
       <Routes>
         <Route path="/" element={<Home />} />
         <Route path="/presenter/login" element={<PresenterDashboard />} />

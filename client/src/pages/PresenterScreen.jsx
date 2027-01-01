@@ -1,6 +1,7 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { useParams } from 'react-router-dom';
-import { useSocket } from '../context/SocketContext';
+import { playersProgress as buildPlayersProgress } from '../lib/gameApi';
+import { useRoomState } from '../lib/useRoomState';
 
 function StatusBanner({ children, tone = 'info' }) {
   const tones = {
@@ -19,76 +20,39 @@ function StatusBanner({ children, tone = 'info' }) {
 
 export default function PresenterScreen() {
   const { roomId } = useParams();
-  const socket = useSocket();
-  const [gameState, setGameState] = useState('WAITING');
-  const [playlist, setPlaylist] = useState(null);
-  const [playedSongs, setPlayedSongs] = useState([]);
-  const [currentSong, setCurrentSong] = useState(null);
-  const [playersProgress, setPlayersProgress] = useState([]);
-  const [lineWinnerName, setLineWinnerName] = useState(null);
-  const [winner, setWinner] = useState(null);
-  const [hideSongInfo, setHideSongInfo] = useState(false);
-  const [error, setError] = useState(null);
-  const [presenterDisconnected, setPresenterDisconnected] = useState(false);
+  const { room, players, error: roomError, connected } = useRoomState(roomId);
   const [celebration, setCelebration] = useState(null);
+  const seenLineWinnerRef = useRef(null);
+  const seenBingoWinnerRef = useRef(null);
+
+  const gameState = room?.status || 'WAITING';
+  const playlist = room ? { name: room.playlistName, tracks: room.playlist } : null;
+  const playedSongs = room?.playedSongs || [];
+  const currentSong = room?.currentSong || null;
+  const playersProgress = useMemo(
+    () => buildPlayersProgress(room, players),
+    [room, players]
+  );
+  const lineWinner = players.find((player) => player.id === room?.lineWinnerPlayerId) || null;
+  const winner = players.find((player) => player.id === room?.bingoWinnerPlayerId) || null;
+  const lineWinnerName = lineWinner?.name || null;
+  const hideSongInfo = Boolean(room?.hideSongInfo);
+  const error = room?.status === 'CLOSED'
+    ? 'La sala está cerrada.'
+    : roomError;
 
   useEffect(() => {
-    if (!socket || !roomId) return undefined;
-
-    const normalizedRoomId = roomId.toUpperCase();
-    socket.emit('screenJoinRoom', { roomId: normalizedRoomId });
-
-    socket.on('screenRoomState', (state) => {
-      setGameState(state.gameState || 'WAITING');
-      setPlaylist(state.playlist || null);
-      setPlayedSongs(state.playedSongs || []);
-      setCurrentSong(state.currentSong || null);
-      setPlayersProgress(state.playersProgress || []);
-      setLineWinnerName(state.lineWinnerName || null);
-      setWinner(state.winner || null);
-      setHideSongInfo(!!state.hideSongInfo);
-      setPresenterDisconnected(false);
-      setError(null);
-    });
-
-    socket.on('screenJoinFailed', ({ message }) => {
-      setError(message || 'No se pudo conectar a la pantalla publica.');
-    });
-
-    socket.on('newSongPlayed', ({ song }) => {
-      setCurrentSong(song);
-      setPlayedSongs((prev) => [...prev, song]);
-      setGameState('PLAYING');
-    });
-
-    socket.on('playersProgress', ({ players }) => setPlayersProgress(players));
-    socket.on('lineWinner', ({ player }) => {
-      setLineWinnerName(player.name);
-      setCelebration({ type: 'line', name: player.name });
-    });
-    socket.on('bingoWinner', ({ player }) => {
-      setWinner(player);
-      setGameState('FINISHED');
-      setCelebration({ type: 'bingo', name: player.name });
-    });
-    socket.on('hideSongInfoChanged', ({ hideSongInfo: hide }) => setHideSongInfo(!!hide));
-    socket.on('presenterDisconnected', () => setPresenterDisconnected(true));
-    socket.on('presenterReconnected', () => setPresenterDisconnected(false));
-    socket.on('roomDestroyed', () => setError('La sala ya no esta disponible.'));
-
-    return () => {
-      socket.off('screenRoomState');
-      socket.off('screenJoinFailed');
-      socket.off('newSongPlayed');
-      socket.off('playersProgress');
-      socket.off('lineWinner');
-      socket.off('bingoWinner');
-      socket.off('hideSongInfoChanged');
-      socket.off('presenterDisconnected');
-      socket.off('presenterReconnected');
-      socket.off('roomDestroyed');
-    };
-  }, [roomId, socket]);
+    if (lineWinner && seenLineWinnerRef.current !== lineWinner.id) {
+      const firstLoad = seenLineWinnerRef.current === null;
+      seenLineWinnerRef.current = lineWinner.id;
+      if (!firstLoad) window.setTimeout(() => setCelebration({ type: 'line', name: lineWinner.name }), 0);
+    }
+    if (winner && seenBingoWinnerRef.current !== winner.id) {
+      const firstLoad = seenBingoWinnerRef.current === null;
+      seenBingoWinnerRef.current = winner.id;
+      if (!firstLoad) window.setTimeout(() => setCelebration({ type: 'bingo', name: winner.name }), 0);
+    }
+  }, [lineWinner, winner]);
 
   useEffect(() => {
     if (!celebration) return undefined;
@@ -138,8 +102,8 @@ export default function PresenterScreen() {
           </div>
 
           <div className="screen-status-stack">
-            {presenterDisconnected && (
-              <StatusBanner tone="warn">El presentador se esta reconectando. La partida sigue protegida.</StatusBanner>
+            {!connected && room && (
+              <StatusBanner tone="warn">Reconectando la pantalla… la partida sigue guardada en Supabase.</StatusBanner>
             )}
             {error && <StatusBanner tone="danger">{error}</StatusBanner>}
           </div>

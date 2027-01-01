@@ -1,9 +1,19 @@
 import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react';
-import { useSocket } from '../context/SocketContext';
+import {
+  closeRoom as closeRoomRpc,
+  createRoom as createRoomRpc,
+  playersProgress as buildPlayersProgress,
+  playNextSong as playNextSongRpc,
+  setHideSongInfo as setHideSongInfoRpc,
+  startGame as startGameRpc,
+  verifyPresenter,
+} from '../lib/gameApi';
+import { useRoomState } from '../lib/useRoomState';
+import { fetchPlaylist, fetchPresetPlaylists, playTrack } from '../lib/spotify';
 import { useNavigate } from 'react-router-dom';
 
 // Spotify Client ID (Hardcoded for frontend PKCE flow purely for the player)
-const SPOTIFY_CLIENT_ID = 'cba7c38ccc6e48e8ad01a3177e95f7ab'; 
+const SPOTIFY_CLIENT_ID = import.meta.env.VITE_SPOTIFY_CLIENT_ID || 'cba7c38ccc6e48e8ad01a3177e95f7ab'; 
 // Spotify requires explicit loopback IP (127.0.0.1) instead of localhost for HTTP development
 const isLocalDev = window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1';
 const SPOTIFY_REDIRECT_URI = isLocalDev 
@@ -34,11 +44,6 @@ const base64encode = (input) => {
     .replace(/\+/g, '-')
     .replace(/\//g, '_');
 }
-
-const getBackendUrl = () => {
-  const defaultBackendUrl = `http://${window.location.hostname}:3001`;
-  return import.meta.env.VITE_BACKEND_URL || defaultBackendUrl;
-};
 
 const extractPlaylistId = (value) => {
   if (!value) return '';
@@ -84,7 +89,6 @@ const ensurePresenterSessionId = () => {
 };
 
 export default function PresenterDashboard() {
-  const socket = useSocket();
   const navigate = useNavigate();
 
   const [spotifyToken, setSpotifyToken] = useState(null);
@@ -94,9 +98,10 @@ export default function PresenterDashboard() {
   const playerRef = useRef(null);
   const refreshTimeoutRef = useRef(null);
   const presenterSessionIdRef = useRef(ensurePresenterSessionId());
-  const presenterReconnectAttemptedRef = useRef(false);
+  const presenterVerifyAttemptedRef = useRef(false);
 
-  const [roomId, setRoomId] = useState('');
+  const [roomId, setRoomId] = useState(() => window.localStorage.getItem(PRESENTER_ROOM_KEY) || '');
+  const { room: roomState, players: roomPlayers, error: roomStateError, refetch: refetchRoom, connected: realtimeConnected } = useRoomState(roomId);
   const [playlistUrl, setPlaylistUrl] = useState('');
   const [selectedPresetId, setSelectedPresetId] = useState('');
   const [presetPlaylists, setPresetPlaylists] = useState([]);
@@ -115,11 +120,9 @@ export default function PresenterDashboard() {
   const [playersProgress, setPlayersProgress] = useState([]);
   const [lineWinnerName, setLineWinnerName] = useState(null);
   const [spotifyWarning, setSpotifyWarning] = useState(null);
-  const [presenterDisconnectedUntil, setPresenterDisconnectedUntil] = useState(null);
-  const connectedWaitingPlayers = useMemo(
-    () => players.filter((player) => player?.isConnected !== false),
-    [players]
-  );
+  // Every joined player counts, even if their phone is locked right now:
+  // their card is generated in Supabase and they rejoin with the same identity.
+  const connectedWaitingPlayers = players;
   const playlistTracks = useMemo(() => {
     if (Array.isArray(playlist?.tracks)) return playlist.tracks;
     if (Array.isArray(playlist)) return playlist;
@@ -160,50 +163,22 @@ export default function PresenterDashboard() {
     setLineWinnerName(null);
     setPlayersProgress([]);
     setPublicBlindMode(false);
-    setPresenterDisconnectedUntil(null);
     setGameState('SETUP');
     setError(null);
   }, []);
 
-  const abandonPresenterRoom = useCallback(() => {
-    if (socket && roomId) {
-      socket.emit('closeRoom', {
-        roomId,
-        presenterSessionId: presenterSessionIdRef.current,
-      });
+  const abandonPresenterRoom = useCallback(async () => {
+    if (roomId) {
+      try {
+        await closeRoomRpc(roomId, presenterSessionIdRef.current);
+      } catch (err) {
+        setError(err.message || 'No se pudo cerrar la sala.');
+        return;
+      }
     }
-
     resetPresenterState();
     navigate('/');
-  }, [navigate, resetPresenterState, roomId, socket]);
-
-  const hydratePresenterState = useCallback((state) => {
-    if (!state) return;
-
-    if (!state.roomId) {
-      resetPresenterState();
-      return;
-    }
-
-    setRoomId(state.roomId || '');
-    setPlayers(state.players || []);
-    if (Array.isArray(state.playlist)) {
-      setPlaylist({ tracks: state.playlist });
-    } else {
-      setPlaylist(state.playlist || null);
-    }
-    setPlayedSongs(state.playedSongs || []);
-    setCurrentSong(state.currentSong || null);
-    setWinner(state.winner || null);
-    setLineWinnerName(state.lineWinnerName || null);
-    setPlayersProgress(state.playersProgress || []);
-    setPublicBlindMode(!!state.hideSongInfo);
-    setGameState(state.gameState || 'WAITING');
-
-    if (state.roomId) {
-      window.localStorage.setItem(PRESENTER_ROOM_KEY, state.roomId);
-    }
-  }, [resetPresenterState]);
+  }, [navigate, resetPresenterState, roomId]);
 
   const refreshSpotifyToken = useCallback(async () => {
     const refreshToken = window.localStorage.getItem(SPOTIFY_REFRESH_TOKEN_KEY);
@@ -314,10 +289,7 @@ export default function PresenterDashboard() {
     const loadPresetPlaylists = async () => {
       setPresetLoading(true);
       try {
-        const res = await fetch(`${getBackendUrl()}/api/spotify/preset-playlists`);
-        const data = await res.json();
-        if (!res.ok) throw new Error(data.error || 'Failed to load preset playlists');
-        setPresetPlaylists(data.playlists || []);
+        setPresetPlaylists(await fetchPresetPlaylists(spotifyToken));
       } catch (err) {
         console.error('Preset playlists load error:', err);
         setError((currentError) => currentError || 'No se pudieron cargar las playlists predefinidas.');
@@ -335,7 +307,7 @@ export default function PresenterDashboard() {
     const hashed = await sha256(codeVerifier);
     const codeChallenge = base64encode(hashed);
 
-    const scope = 'streaming user-read-email user-read-private user-modify-playback-state';
+    const scope = 'streaming user-read-email user-read-private user-modify-playback-state playlist-read-private playlist-read-collaborative';
     const authUrl = new URL("https://accounts.spotify.com/authorize")
 
     clearSpotifySession();
@@ -411,137 +383,65 @@ export default function PresenterDashboard() {
     };
   }, [clearSpotifySession, refreshSpotifyToken, spotifyToken]);
 
-  // Socket Events
+  // Supabase state. Disconnecting never destroys the room: on reload or
+  // reconnect the presenter simply reads the same room back and verifies
+  // ownership with the saved presenter secret.
   useEffect(() => {
-    if (!socket) return;
-    const onSocketConnect = () => {
-      presenterReconnectAttemptedRef.current = false;
-      const savedRoomId = window.localStorage.getItem(PRESENTER_ROOM_KEY);
-      const presenterSessionId = presenterSessionIdRef.current;
-      if (!savedRoomId || !presenterSessionId || presenterReconnectAttemptedRef.current) return;
-
-      presenterReconnectAttemptedRef.current = true;
-      socket.emit('reconnectPresenter', {
-        roomId: savedRoomId,
-        presenterSessionId,
-      });
-    };
-
-    const onSocketDisconnect = () => {
-      presenterReconnectAttemptedRef.current = false;
-    };
-
-    socket.on('connect', onSocketConnect);
-    socket.on('disconnect', onSocketDisconnect);
-    socket.on('roomCreated', ({ roomId }) => {
-      setRoomId(roomId);
-      setGameState('WAITING');
-      setPresenterDisconnectedUntil(null);
-      window.localStorage.setItem(PRESENTER_ROOM_KEY, roomId);
-    });
-    socket.on('playerJoined', ({ players }) => setPlayers(players));
-    socket.on('playerLeft', ({ players }) => setPlayers(players));
-    socket.on('gameStartedPresenter', ({ players }) => {
-      setPlayers(players);
-      setGameState('PLAYING');
-      // Init progress table with all players at 0
-      setPlayersProgress(players.map(p => ({ id: p.id, name: p.name, markedCount: 0, cardSize: 16, hasLine: false, hasBingo: false })));
-    });
-    socket.on('bingoWinner', ({ player }) => { setWinner(player); setGameState('FINISHED'); });
-    socket.on('error', (err) => { setError(err); setLoading(false); });
-    socket.on('playersProgress', ({ players }) => {
-      setPlayersProgress(players);
-    });
-    socket.on('presenterRoomState', (state) => {
-      hydratePresenterState(state);
-      setPresenterDisconnectedUntil(null);
-      setError(null);
-    });
-    socket.on('presenterReconnectFailed', ({ message }) => {
-      resetPresenterState();
-      setError(message || 'No se pudo recuperar la sala del presentador.');
-    });
-    socket.on('presenterDisconnected', ({ reconnectDeadline }) => {
-      setPresenterDisconnectedUntil(reconnectDeadline || null);
-    });
-    socket.on('presenterReconnected', () => {
-      setPresenterDisconnectedUntil(null);
-    });
-    socket.on('hideSongInfoChanged', ({ hideSongInfo: hide }) => {
-      setPublicBlindMode(!!hide);
-    });
-    socket.on('newSongPlayed', async ({ song }) => {
-      setCurrentSong(song);
-      setPlayedSongs((prev) => [...prev, song]);
-
-      if (song?.uri && spotifyToken) {
-        try {
-          const playEndpoint = deviceId
-            ? `https://api.spotify.com/v1/me/player/play?device_id=${deviceId}`
-            : 'https://api.spotify.com/v1/me/player/play';
-
-          await fetch(playEndpoint, {
-            method: 'PUT',
-            headers: {
-              Authorization: `Bearer ${spotifyToken}`,
-              'Content-Type': 'application/json'
-            },
-            body: JSON.stringify({ uris: [song.uri] })
-          });
-        } catch (err) {
-          console.error('Playback command failed:', err);
-        }
+    const savedRoomId = window.localStorage.getItem(PRESENTER_ROOM_KEY);
+    if (!savedRoomId || presenterVerifyAttemptedRef.current) return;
+    presenterVerifyAttemptedRef.current = true;
+    verifyPresenter(savedRoomId, presenterSessionIdRef.current).catch((err) => {
+      if (/not valid|not found/i.test(err.message || '')) {
+        resetPresenterState();
+        setError('No se pudo recuperar la sala anterior. Puedes crear una nueva.');
+      } else {
+        setError('No se pudo comprobar la sala anterior. Tu partida sigue guardada; reintenta al recuperar conexión.');
       }
     });
-    socket.on('roomDestroyed', () => {
-      resetPresenterState();
-      setError('La sala del presentador expiró por desconexión prolongada.');
-    });
-    socket.on('lineWinner', ({ player }) => {
-      setLineWinnerName(player.name);
-      setPlayersProgress(prev => prev.map(p =>
-        p.name === player.name ? { ...p, hasLine: true } : p
-      ));
-    });
-    return () => {
-      socket.off('connect', onSocketConnect);
-      socket.off('disconnect', onSocketDisconnect);
-      socket.off('roomCreated'); socket.off('playerJoined'); socket.off('playerLeft');
-      socket.off('gameStartedPresenter'); socket.off('bingoWinner'); socket.off('error');
-      socket.off('playersProgress'); socket.off('lineWinner');
-      socket.off('presenterRoomState'); socket.off('presenterReconnectFailed');
-      socket.off('presenterDisconnected'); socket.off('presenterReconnected');
-      socket.off('hideSongInfoChanged');
-      socket.off('newSongPlayed');
-      socket.off('roomDestroyed');
-    };
-  }, [deviceId, hydratePresenterState, resetPresenterState, socket, spotifyToken]);
+  }, [resetPresenterState]);
 
   useEffect(() => {
-    if (!roomId && gameState !== 'SETUP') {
+    if (!roomId || !roomState) return;
+    setPlayers(roomPlayers);
+    setPlaylist({ name: roomState.playlistName, tracks: roomState.playlist });
+    setPlayedSongs(roomState.playedSongs || []);
+    setCurrentSong(roomState.currentSong || null);
+    setWinner(roomPlayers.find((player) => player.id === roomState.bingoWinnerPlayerId) || null);
+    setLineWinnerName(roomPlayers.find((player) => player.id === roomState.lineWinnerPlayerId)?.name || null);
+    setPlayersProgress(buildPlayersProgress(roomState, roomPlayers));
+    setPublicBlindMode(Boolean(roomState.hideSongInfo));
+    if (roomState.status === 'CLOSED') {
       resetPresenterState();
+      setError('La sala está cerrada. Puedes crear una nueva.');
+      return;
     }
-  }, [gameState, resetPresenterState, roomId]);
+    setGameState(roomState.status === 'PLAYING' ? 'PLAYING' : roomState.status === 'FINISHED' ? 'FINISHED' : 'WAITING');
+    window.localStorage.setItem(PRESENTER_ROOM_KEY, roomState.id);
+  }, [roomId, roomState, roomPlayers, resetPresenterState]);
 
   const handleCreateRoom = async () => {
     const pid = selectedPresetId || extractPlaylistId(playlistUrl);
     if (!pid) return setError('Please enter a Spotify Playlist URL or choose a preset playlist.');
+    if (!spotifyToken) return setError('Inicia sesión en Spotify primero.');
 
     setLoading(true); setError(null);
     try {
-      const backendUrl = getBackendUrl();
-      const res = await fetch(`${backendUrl}/api/spotify/playlist/${pid}`);
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Failed to fetch playlist');
+      const data = await fetchPlaylist(spotifyToken, pid);
       if (data.tracks.length < 16) throw new Error('Playlist needs at least 16 songs.');
+      const room = await createRoomRpc({
+        presenterSecret: presenterSessionIdRef.current,
+        playlist: data.tracks,
+        playlistName: data.name,
+      });
       setPlaylist(data);
       setPlayedSongs([]);
       setCurrentSong(null);
       setWinner(null);
       setLineWinnerName(null);
-      socket.emit('createRoom', {
-        presenterSessionId: presenterSessionIdRef.current,
-      });
+      setPlayers([]);
+      setRoomId(room.id);
+      setGameState('WAITING');
+      window.localStorage.setItem(PRESENTER_ROOM_KEY, room.id);
     } catch (err) {
       setError(err.message);
     } finally {
@@ -549,11 +449,20 @@ export default function PresenterDashboard() {
     }
   };
 
-  const handleStartGame = () => {
+  const handleStartGame = async () => {
     if (connectedWaitingPlayers.length === 0) {
-      return setError('Wait for at least 1 connected player to join');
+      return setError('Wait for at least 1 player to join');
     }
-    socket.emit('startGame', { roomId, playlist: playlistTracks });
+    setLoading(true); setError(null);
+    try {
+      await startGameRpc(roomId, presenterSessionIdRef.current, playlistTracks, playlist?.name);
+      setGameState('PLAYING');
+      await refetchRoom();
+    } catch (err) {
+      setError(err.message || 'No se pudo iniciar la partida.');
+    } finally {
+      setLoading(false);
+    }
   };
 
   const openPresenterScreen = () => {
@@ -561,11 +470,14 @@ export default function PresenterDashboard() {
     window.open(`/presenter/screen/${roomId}`, '_blank', 'noopener,noreferrer');
   };
 
-  const toggleBlindMode = () => {
+  const toggleBlindMode = async () => {
     const nextValue = !publicBlindMode;
     setPublicBlindMode(nextValue);
-    if (socket && roomId) {
-      socket.emit('setHideSongInfo', { roomId, hideSongInfo: nextValue });
+    try {
+      await setHideSongInfoRpc(roomId, presenterSessionIdRef.current, nextValue);
+    } catch (err) {
+      setPublicBlindMode(!nextValue);
+      setError(err.message || 'No se pudo cambiar el modo TV.');
     }
   };
 
@@ -575,7 +487,23 @@ export default function PresenterDashboard() {
     if (remaining.length === 0) return alert('No more songs in playlist!');
 
     const randomTrack = remaining[Math.floor(Math.random() * remaining.length)];
-    socket.emit('playNextSong', { roomId, song: randomTrack });
+    setError(null);
+    try {
+      const room = await playNextSongRpc(roomId, presenterSessionIdRef.current, randomTrack);
+      setCurrentSong(room.currentSong);
+      setPlayedSongs(room.playedSongs);
+      if (randomTrack.uri && spotifyToken) {
+        try {
+          await playTrack(spotifyToken, deviceId, randomTrack.uri);
+        } catch (err) {
+          console.error('Playback command failed:', err);
+          setSpotifyWarning('La canción ya salió en el bingo, pero Spotify no la reprodujo. Revisa el dispositivo y pulsa play en Spotify.');
+        }
+      }
+      refetchRoom();
+    } catch (err) {
+      setError(err.message || 'No se pudo sacar la siguiente canción.');
+    }
   };
 
   // --- PRIVATE ACCESS GATE ---
@@ -785,7 +713,7 @@ export default function PresenterDashboard() {
         minHeight: 0 
       }}>
         <div className="glass-panel" style={{ display: 'flex', flexDirection: 'column', overflow: 'hidden', minHeight: 0 }}>
-          {(spotifyWarning || !spotifyToken || presenterDisconnectedUntil) && (
+          {(spotifyWarning || !spotifyToken || !realtimeConnected || roomStateError) && (
             <div style={{ marginBottom: '1rem', display: 'flex', flexDirection: 'column', gap: '0.6rem' }}>
               {spotifyWarning && (
                 <div style={{ padding: '12px', borderRadius: '12px', background: 'rgba(250, 204, 21, 0.12)', color: '#fde68a' }}>
@@ -800,9 +728,9 @@ export default function PresenterDashboard() {
                   </div>
                 </div>
               )}
-              {presenterDisconnectedUntil && (
+              {(!realtimeConnected || roomStateError) && (
                 <div style={{ padding: '12px', borderRadius: '12px', background: 'rgba(59, 130, 246, 0.12)', color: '#bfdbfe' }}>
-                  El servidor ha dejado margen para que el presentador se reconecte antes de cerrar la sala.
+                  Reconectando con Supabase… la sala y los cartones siguen guardados, nadie sale de la partida.
                 </div>
               )}
             </div>
@@ -1018,7 +946,7 @@ export default function PresenterDashboard() {
           They successfully marked all required songs.
         </p>
         <div style={{ display: 'flex', gap: '15px', justifyContent: 'center' }}>
-          <button onClick={() => window.location.reload()}>Jugar otra vez</button>
+          <button onClick={handleStartGame} disabled={loading}>{loading ? 'Creando cartones…' : 'Jugar otra vez'}</button>
           <button className="secondary" onClick={abandonPresenterRoom}>Ir al Inicio</button>
         </div>
       </div>

@@ -1,5 +1,7 @@
 import React, { useState, useEffect, useCallback, useRef } from 'react';
-import { useSocket } from '../context/SocketContext';
+import { claimWin as claimWinRpc, joinRoom, touchPlayer, updateMarks } from '../lib/gameApi';
+import { useRoomState } from '../lib/useRoomState';
+import { LS_CARD, LS_MARKED, LS_PLAYER, LS_STATE, getPlayerSession } from '../lib/playerSession';
 import { useParams, useNavigate } from 'react-router-dom';
 
 // ---- Toast / Popup component ----
@@ -60,17 +62,15 @@ function WinnerOverlay({ message, emoji, onClose }) {
 
 let toastCounter = 0;
 
-// Keys para localStorage
-const LS_ROOM = 'bingo_roomId';
-const LS_PLAYER = 'bingo_playerId';
-const LS_NAME = 'bingo_playerName';
-const LS_CARD = (roomId, playerId) => `bingo_card_${roomId}_${playerId}`;
-const LS_MARKED = (roomId, playerId) => `bingo_marked_${roomId}_${playerId}`;
-const LS_STATE = (roomId, playerId) => `bingo_state_${roomId}_${playerId}`;
 
 export default function PlayerGame() {
   const { roomId } = useParams();
-  const socket = useSocket();
+  const { room, players, loading: roomLoading, error: roomError, refetch, connected } = useRoomState(roomId);
+  const sessionRef = useRef(getPlayerSession());
+  const dirtyMarksRef = useRef(false);
+  const joinedRef = useRef(false);
+  const seenLineWinnerRef = useRef(null);
+  const seenBingoWinnerRef = useRef(null);
   const navigate = useNavigate();
 
   const [gameState, setGameState] = useState('WAITING');
@@ -146,14 +146,14 @@ export default function PlayerGame() {
           setCard(parsedCard);
           setGameState('PLAYING'); // Mostrar cartón inmediatamente, no esperar al servidor
         }
-      } catch (e) { /* ignorar */ }
+      } catch { /* ignorar */ }
     }
 
     if (savedMarked) {
       try {
         const parsedMarked = JSON.parse(savedMarked);
         setMarkedIndexes(new Set(parsedMarked));
-      } catch (e) { /* ignorar */ }
+      } catch { /* ignorar */ }
     }
 
     if (savedState) {
@@ -163,7 +163,7 @@ export default function PlayerGame() {
         if (s.hasClaimedBingo) setHasClaimedBingo(s.hasClaimedBingo);
         if (s.lineAttempts !== undefined) setLineAttempts(s.lineAttempts);
         if (s.bingoAttempts !== undefined) setBingoAttempts(s.bingoAttempts);
-      } catch (e) { /* ignorar */ }
+      } catch { /* ignorar */ }
     }
   }, [roomId]);
 
@@ -178,17 +178,18 @@ export default function PlayerGame() {
       JSON.stringify(Array.from(markedIndexes))
     );
 
-    // Sincronizar con servidor (debounced)
-    if (!socket) return;
-    const timer = setTimeout(() => {
-      socket.emit('updateProgress', {
-        roomId: roomId.toUpperCase(),
-        playerId,
-        markedIndexes: Array.from(markedIndexes),
-      });
+    if (!dirtyMarksRef.current) return undefined;
+    const timer = setTimeout(async () => {
+      try {
+        await updateMarks(roomId, playerId, sessionRef.current.playerSecret, Array.from(markedIndexes));
+        dirtyMarksRef.current = false;
+      } catch (err) {
+        // Keep the marks locally; the next toggle/poll retries the sync.
+        console.error('No se pudieron guardar las marcas', err);
+      }
     }, 500);
     return () => clearTimeout(timer);
-  }, [markedIndexes, socket, roomId, gameState]);
+  }, [markedIndexes, roomId, gameState]);
 
   // ── FIX: Guardar estado del juego cuando cambia ───────────────────────────
   useEffect(() => {
@@ -202,157 +203,76 @@ export default function PlayerGame() {
     }));
   }, [hasClaimedLine, hasClaimedBingo, lineAttempts, bingoAttempts, roomId]);
 
-  // ── Socket handlers ───────────────────────────────────────────────────────
+  // ── Supabase state: identity/card/marks survive reloads and disconnects ──
   useEffect(() => {
-    if (!socket) return;
+    const session = sessionRef.current;
+    if (!roomId || !session.playerId || !session.playerSecret || joinedRef.current) return;
+    joinedRef.current = true;
+    joinRoom({
+      roomId,
+      playerId: session.playerId,
+      playerSecret: session.playerSecret,
+      playerName: session.playerName || 'Jugador',
+    }).then(() => refetch()).catch((err) => {
+      joinedRef.current = false;
+      addToast(err.message || 'No se pudo recuperar tu sesión.', 'error', 7000);
+    });
+  }, [roomId, refetch, addToast]);
 
-    const onJoinSuccess = (data) => {
-      if (data.lineAttempts !== undefined) setLineAttempts(data.lineAttempts);
-      if (data.bingoAttempts !== undefined) setBingoAttempts(data.bingoAttempts);
-    };
+  useEffect(() => {
+    const session = sessionRef.current;
+    if (!roomId || !session.playerId || !session.playerSecret) return undefined;
+    const heartbeat = window.setInterval(() => {
+      touchPlayer(roomId, session.playerId, session.playerSecret).catch(() => {});
+    }, 30000);
+    return () => window.clearInterval(heartbeat);
+  }, [roomId]);
 
-    const onGameStarted = ({ card: serverCard, markedIndexes: serverMarked, hasLine, hasBingo,
-      roomLineClaimed: rLC, lineAttempts: lA, bingoAttempts: bA }) => {
-      const playerId = localStorage.getItem(LS_PLAYER);
-
-      // Guardar cartón en localStorage para recuperarlo si se recarga
-      if (serverCard && serverCard.length > 0 && playerId) {
-        localStorage.setItem(LS_CARD(roomId, playerId), JSON.stringify(serverCard));
-        setCard(serverCard);
+  useEffect(() => {
+    if (!room) return;
+    const me = players.find((player) => player.id === sessionRef.current.playerId);
+    if (room.status === 'WAITING') setGameState('WAITING');
+    if (room.status === 'PLAYING') setGameState('PLAYING');
+    if (room.status === 'FINISHED') setGameState('GAME_OVER');
+    setRoomLineClaimed(room.lineLocked);
+    if (me) {
+      if (me.card?.length > 0) {
+        setCard(me.card);
+        localStorage.setItem(LS_CARD(roomId, me.id), JSON.stringify(me.card));
       }
-
-      setGameState('PLAYING');
-      setHasClaimedLine(hasLine || false);
-      setHasClaimedBingo(hasBingo || false);
-      setRoomLineClaimed(rLC || false);
-
-      if (lA !== undefined) setLineAttempts(lA);
-      if (bA !== undefined) setBingoAttempts(bA);
-
-      // El servidor manda las casillas marcadas al reconectar — tiene prioridad
-      // sobre lo que teníamos en localStorage (es la fuente de verdad)
-      if (serverMarked && serverMarked.length > 0) {
-        setMarkedIndexes(new Set(serverMarked));
-        if (playerId) {
-          localStorage.setItem(LS_MARKED(roomId, playerId), JSON.stringify(serverMarked));
+      if (!dirtyMarksRef.current) setMarkedIndexes(new Set(me.markedIndexes || []));
+      setHasClaimedLine(me.hasLine);
+      setHasClaimedBingo(me.hasBingo);
+      setLineAttempts(me.lineAttempts);
+      setBingoAttempts(me.bingoAttempts);
+    }
+    const lineWinner = players.find((player) => player.id === room.lineWinnerPlayerId);
+    if (lineWinner && seenLineWinnerRef.current !== lineWinner.id) {
+      const firstLoad = seenLineWinnerRef.current === null;
+      seenLineWinnerRef.current = lineWinner.id;
+      if (!firstLoad) {
+        const mine = lineWinner.id === sessionRef.current.playerId;
+        showOverlay(mine ? '¡HAS CANTADO LÍNEA! 🎉' : `¡LÍNEA! 🎉\n${lineWinner.name}`, mine ? '📢' : '🔔');
+        addToast(`📢 ${lineWinner.name} cantó LÍNEA!`, 'winner', 6000);
+      }
+    }
+    const bingoWinner = players.find((player) => player.id === room.bingoWinnerPlayerId);
+    if (bingoWinner) {
+      setWinner(bingoWinner);
+      if (seenBingoWinnerRef.current !== bingoWinner.id) {
+        const firstLoad = seenBingoWinnerRef.current === null;
+        seenBingoWinnerRef.current = bingoWinner.id;
+        if (!firstLoad) {
+          const mine = bingoWinner.id === sessionRef.current.playerId;
+          showOverlay(mine ? 'HAS CANTADO BINGO!' : `BINGO!\n${bingoWinner.name}`, mine ? '🎉' : '🏆');
         }
       }
-    };
-
-    const onLineWinner = ({ player }) => {
-      const localPlayerId = localStorage.getItem(LS_PLAYER);
-      const isMine = !!localPlayerId && localPlayerId === player.id;
-      setRoomLineClaimed(true);
-      if (isMine) {
-        setHasClaimedLine(true);
-        setLineSubmitting(false);
-        showOverlay(`¡HAS CANTADO LÍNEA! 🎉`, '📢');
-      } else {
-        showOverlay(`¡LÍNEA! 🎉\n${player.name}`, '🔔');
-      }
-      addToast(`📢 ${player.name} cantó LÍNEA!`, 'winner', 6000);
-    };
-
-    const onBingoWinner = ({ player }) => {
-      const localPlayerId = localStorage.getItem(LS_PLAYER);
-      const isMine = !!localPlayerId && localPlayerId === player.id;
-      if (isMine) {
-        setHasClaimedBingo(true);
-        showOverlay('HAS CANTADO BINGO!', '🎉');
-      } else {
-        showOverlay(`BINGO!\n${player.name}`, '🏆');
-      }
-      setWinner(player);
-      setGameState('GAME_OVER');
-      // Limpiar localStorage al terminar la partida
-      const playerId = localStorage.getItem(LS_PLAYER);
-      if (playerId && roomId) {
-        localStorage.removeItem(LS_CARD(roomId, playerId));
-        localStorage.removeItem(LS_MARKED(roomId, playerId));
-        localStorage.removeItem(LS_STATE(roomId, playerId));
-      }
-    };
-
-    const onWinInvalid = ({ reason, invalidIndexes, type, attemptsLeft }) => {
-      setLineSubmitting(false);
-      setBingoSubmitting(false);
-
-      if (type === 'LINE') setLineAttempts(attemptsLeft ?? 0);
-      else setBingoAttempts(attemptsLeft ?? 0);
-
-      if (reason === 'OUT_OF_ATTEMPTS') {
-        addToast(`Te has quedado sin intentos para ${type === 'LINE' ? 'la linea' : 'el bingo'}.`, 'error', 6000);
-        return;
-      }
-
-      if (reason === 'LINE_ALREADY_TAKEN') {
-        setRoomLineClaimed(true);
-        addToast('La linea ya fue cantada. Ese boton queda bloqueado para todos.', 'error', 5000);
-        return;
-      }
-
-      if (reason === 'ALREADY_CLAIMED') {
-        if (type === 'LINE') {
-          setHasClaimedLine(true);
-          setRoomLineClaimed(true);
-        } else {
-          setHasClaimedBingo(true);
-        }
-        addToast(`Ya habias reclamado ${type === 'LINE' ? 'la linea' : 'el bingo'}.`, 'info', 4000);
-        return;
-      }
-
-      if (reason === 'INVALID_MARKS') {
-        const attemptLabel = attemptsLeft === 1 ? 'Te queda 1 intento.' : `Te quedan ${attemptsLeft} intentos.`;
-        const typeLabel = type === 'LINE' ? 'la linea' : 'el bingo';
-        addToast(`Habias marcado canciones que aun no han sonado. Se han desmarcado automaticamente y has gastado un intento para ${typeLabel}. ${attemptLabel}`, 'error', 7000);
-        if (invalidIndexes) {
-          setMarkedIndexes(prev => {
-            const next = new Set(prev);
-            invalidIndexes.forEach(idx => next.delete(idx));
-            return next;
-          });
-        }
-      } else {
-        const typeLabel = type === 'LINE' ? 'la linea' : 'el bingo';
-        const attemptLabel = attemptsLeft === 1 ? 'Te queda 1 intento.' : `Te quedan ${attemptsLeft} intentos.`;
-        addToast(`Aun no tienes completo ${typeLabel}. ${attemptLabel}`, 'error', 5000);
-      }
-    };
-
-    const onRoomDestroyed = () => {
-      // Limpiar sesión al destruir la sala
-      const playerId = localStorage.getItem(LS_PLAYER);
-      if (playerId && roomId) {
-        localStorage.removeItem(LS_CARD(roomId, playerId));
-        localStorage.removeItem(LS_MARKED(roomId, playerId));
-        localStorage.removeItem(LS_STATE(roomId, playerId));
-      }
-      localStorage.removeItem(LS_ROOM);
-      localStorage.removeItem(LS_PLAYER);
-      localStorage.removeItem(LS_NAME);
-      navigate('/');
-    };
-
-    socket.on('joinSuccess', onJoinSuccess);
-    socket.on('gameStarted', onGameStarted);
-    socket.on('lineWinner', onLineWinner);
-    socket.on('bingoWinner', onBingoWinner);
-    socket.on('winInvalid', onWinInvalid);
-    socket.on('roomDestroyed', onRoomDestroyed);
-
-    return () => {
-      socket.off('joinSuccess', onJoinSuccess);
-      socket.off('gameStarted', onGameStarted);
-      socket.off('lineWinner', onLineWinner);
-      socket.off('bingoWinner', onBingoWinner);
-      socket.off('winInvalid', onWinInvalid);
-      socket.off('roomDestroyed', onRoomDestroyed);
-    };
-  }, [socket, navigate, addToast, showOverlay, roomId]);
+    }
+  }, [room, players, roomId, addToast, showOverlay]);
 
   const toggleMark = (index) => {
     if (gameState !== 'PLAYING' || lineSubmitting || bingoSubmitting) return;
+    dirtyMarksRef.current = true;
     setMarkedIndexes(prev => {
       const next = new Set(prev);
       if (next.has(index)) next.delete(index);
@@ -388,8 +308,7 @@ export default function PlayerGame() {
 
   const { localLine, localBingo } = checkGeometry();
 
-  const claimWin = (type) => {
-    if (!socket) return;
+  const claimWin = async (type) => {
     if (type === 'LINE') {
       if (hasClaimedLine || roomLineClaimed || lineAttempts <= 0 || lineSubmitting) return;
       if (!localLine) { addToast('❌ No tienes una línea todavía.', 'error'); return; }
@@ -400,15 +319,92 @@ export default function PlayerGame() {
       setBingoSubmitting(true);
     }
 
-    socket.emit('claimWin', {
-      roomId: roomId.toUpperCase(),
-      playerId: localStorage.getItem(LS_PLAYER),
-      markedIndexes: Array.from(markedIndexes),
-      type,
-    });
+    try {
+      const result = await claimWinRpc(
+        roomId,
+        sessionRef.current.playerId,
+        sessionRef.current.playerSecret,
+        type,
+        Array.from(markedIndexes)
+      );
+      dirtyMarksRef.current = false;
+      if (type === 'LINE') setLineAttempts(result.attemptsLeft ?? lineAttempts);
+      else setBingoAttempts(result.attemptsLeft ?? bingoAttempts);
+
+      if (result.success) {
+        if (type === 'LINE') {
+          setHasClaimedLine(true);
+          setRoomLineClaimed(true);
+          showOverlay('¡HAS CANTADO LÍNEA! 🎉', '📢');
+        } else {
+          setHasClaimedBingo(true);
+          showOverlay('HAS CANTADO BINGO!', '🎉');
+        }
+      } else if (result.reason === 'OUT_OF_ATTEMPTS') {
+        addToast(`Te has quedado sin intentos para ${type === 'LINE' ? 'la linea' : 'el bingo'}.`, 'error', 6000);
+      } else if (result.reason === 'LINE_ALREADY_TAKEN') {
+        setRoomLineClaimed(true);
+        addToast('La linea ya fue cantada. Ese boton queda bloqueado para todos.', 'error', 5000);
+      } else if (result.reason === 'ALREADY_CLAIMED') {
+        if (type === 'LINE') { setHasClaimedLine(true); setRoomLineClaimed(true); }
+        else setHasClaimedBingo(true);
+        addToast(`Ya habias reclamado ${type === 'LINE' ? 'la linea' : 'el bingo'}.`, 'info', 4000);
+      } else if (result.reason === 'INVALID_MARKS') {
+        const attemptLabel = result.attemptsLeft === 1 ? 'Te queda 1 intento.' : `Te quedan ${result.attemptsLeft} intentos.`;
+        addToast(`Habias marcado canciones que aun no han sonado. Se han desmarcado automaticamente y has gastado un intento. ${attemptLabel}`, 'error', 7000);
+        if (result.invalidIndexes?.length) {
+          dirtyMarksRef.current = true;
+          setMarkedIndexes(prev => {
+            const next = new Set(prev);
+            result.invalidIndexes.forEach(idx => next.delete(idx));
+            return next;
+          });
+        }
+      } else {
+        const attemptLabel = result.attemptsLeft === 1 ? 'Te queda 1 intento.' : `Te quedan ${result.attemptsLeft} intentos.`;
+        addToast(`Aun no tienes completo ${type === 'LINE' ? 'la linea' : 'el bingo'}. ${attemptLabel}`, 'error', 5000);
+      }
+      refetch();
+    } catch (err) {
+      addToast(err.message || 'No se pudo comprobar la reclamación. Inténtalo otra vez.', 'error', 6000);
+    } finally {
+      setLineSubmitting(false);
+      setBingoSubmitting(false);
+    }
   };
 
   // ── Render: WAITING ───────────────────────────────────────────────────────
+  if (!sessionRef.current.playerId || !sessionRef.current.playerSecret) {
+    return (
+      <div className="glass-panel" style={{ maxWidth: '400px', margin: '15vh auto', textAlign: 'center' }}>
+        <h2>Entra primero a la sala</h2>
+        <p>Necesitas unirte con el PIN para guardar tu identidad y tu cartón en este móvil.</p>
+        <button onClick={() => navigate('/join')} style={{ width: '100%', marginTop: '1rem' }}>Ir a entrar</button>
+      </div>
+    );
+  }
+
+  if (room?.status === 'CLOSED') {
+    return (
+      <div className="glass-panel" style={{ maxWidth: '400px', margin: '15vh auto', textAlign: 'center' }}>
+        <h2>La sala está cerrada</h2>
+        <p>El presentador cerró esta partida. Tu identidad y tu cartón no se han borrado.</p>
+        <button onClick={() => navigate('/')} style={{ width: '100%', marginTop: '1rem' }}>Volver al Inicio</button>
+      </div>
+    );
+  }
+
+  if (!room && (roomLoading || roomError)) {
+    return (
+      <div className="glass-panel" style={{ maxWidth: '400px', margin: '15vh auto', textAlign: 'center' }}>
+        <h2>{roomLoading ? 'Cargando tu sala…' : 'No se pudo cargar la sala'}</h2>
+        {roomError && <p>{roomError}</p>}
+        <button onClick={refetch} style={{ width: '100%', marginTop: '1rem' }}>Reintentar</button>
+        <button className="secondary" onClick={() => navigate('/join')} style={{ width: '100%', marginTop: '10px' }}>Volver a entrar</button>
+      </div>
+    );
+  }
+
   if (gameState === 'WAITING') {
     return (
       <div className="glass-panel" style={{ maxWidth: '400px', margin: '15vh auto', textAlign: 'center' }}>
@@ -426,6 +422,7 @@ export default function PlayerGame() {
     return (
       <div style={{ maxWidth: '600px', margin: '0 auto', padding: '10px' }}>
         <Toast toasts={toasts} />
+        {!connected && <div style={{ background: 'rgba(217,119,6,0.9)', color: 'white', borderRadius: '12px', padding: '10px', marginBottom: '10px', textAlign: 'center', fontWeight: 700 }}>Reconectando… tu cartón y tus marcas están guardados.</div>}
         {overlay && <WinnerOverlay message={overlay.message} emoji={overlay.emoji} onClose={() => setOverlay(null)} />}
 
         <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: '10px', alignItems: 'center' }}>
@@ -543,7 +540,7 @@ export default function PlayerGame() {
     return (
       <div className="glass-panel" style={{ maxWidth: '500px', margin: '15vh auto', textAlign: 'center' }}>
         <h1 style={{ fontSize: 'clamp(2.5rem, 10vw, 4rem)', color: 'var(--accent-color)', fontWeight: '900' }}>
-          {winner?.socketId === socket?.id ? '¡GANASTE! 🎉' : 'FIN DEL JUEGO'}
+          {winner?.id === sessionRef.current.playerId ? '¡GANASTE! 🎉' : 'FIN DEL JUEGO'}
         </h1>
         <p style={{ fontSize: '1.5rem', marginTop: '1rem', opacity: 0.8 }}>
           Ganador: <strong style={{ color: 'white' }}>{winner?.name}</strong>

@@ -1,9 +1,9 @@
 import React, { useState, useEffect } from 'react';
-import { useSocket } from '../context/SocketContext';
+import { joinRoom } from '../lib/gameApi';
+import { ensurePlayerIdentity, getPlayerSession, savePlayerSession } from '../lib/playerSession';
 import { useNavigate } from 'react-router-dom';
 
 export default function PlayerJoin() {
-  const socket = useSocket();
   const navigate = useNavigate();
 
   const [roomId, setRoomId] = useState('');
@@ -14,60 +14,43 @@ export default function PlayerJoin() {
 
   useEffect(() => {
     // Check for saved session
-    const savedRoomId = localStorage.getItem('bingo_roomId');
-    const savedPlayerId = localStorage.getItem('bingo_playerId');
-    const savedPlayerName = localStorage.getItem('bingo_playerName');
+    const { roomId: savedRoomId, playerId: savedPlayerId, playerSecret: savedPlayerSecret, playerName: savedPlayerName } = getPlayerSession();
     
-    if (savedRoomId && savedPlayerId && savedPlayerName) {
+    if (savedRoomId && savedPlayerId && savedPlayerSecret && savedPlayerName) {
       setHasSavedSession(true);
       setPlayerName(savedPlayerName);
     }
   }, []);
 
-  useEffect(() => {
-    if (!socket) return;
-    
-    socket.on('joinSuccess', ({ roomId, player }) => {
-      localStorage.setItem('bingo_roomId', roomId);
-      localStorage.setItem('bingo_playerId', player.id);
-      localStorage.setItem('bingo_playerName', player.name);
-      navigate(`/game/${roomId}`);
-    });
 
-    socket.on('joinError', ({ message }) => {
-      setError(message);
-      setLoading(false);
-    });
-
-    return () => {
-      socket.off('joinSuccess');
-      socket.off('joinError');
-    };
-  }, [socket, navigate]);
-
-  const handleJoin = (e, isResume = false) => {
+  const handleJoin = async (e, isResume = false) => {
     if (e) e.preventDefault();
-    if (!roomId || !playerName) {
+    const targetRoomId = (isResume && !roomId
+      ? localStorage.getItem('bingo_roomId')
+      : roomId
+    )?.toUpperCase();
+    if (!targetRoomId || !playerName.trim()) {
       setError('Por favor, introduce el PIN y tu nombre.');
       return;
     }
-    
+
     setLoading(true);
     setError(null);
-    
-    const savedRoomId = localStorage.getItem('bingo_roomId');
-    const savedPlayerId = localStorage.getItem('bingo_playerId');
-    
-    // Automatically use saved player ID if the room PIN matches, regardless of which button clicked
-    const effectivePlayerId = (isResume || roomId.toUpperCase() === savedRoomId?.toUpperCase()) 
-      ? savedPlayerId 
-      : null;
-
-    socket.emit('joinRoom', { 
-      roomId: roomId.toUpperCase(), 
-      playerName, 
-      playerId: effectivePlayerId 
-    });
+    try {
+      const identity = ensurePlayerIdentity(targetRoomId);
+      const { player } = await joinRoom({
+        roomId: targetRoomId,
+        playerId: identity.playerId,
+        playerSecret: identity.playerSecret,
+        playerName: playerName.trim(),
+      });
+      savePlayerSession(targetRoomId, player);
+      navigate(`/game/${targetRoomId}`);
+    } catch (err) {
+      setError(err.message || 'No se pudo entrar a la sala.');
+    } finally {
+      setLoading(false);
+    }
   };
 
   return (
