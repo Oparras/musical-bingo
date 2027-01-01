@@ -145,11 +145,23 @@ export default function PresenterDashboard() {
   }, []);
 
   const clearSpotifySession = useCallback(() => {
-    window.localStorage.removeItem(SPOTIFY_ACCESS_TOKEN_KEY);
-    window.localStorage.removeItem(SPOTIFY_REFRESH_TOKEN_KEY);
-    window.localStorage.removeItem(SPOTIFY_EXPIRES_AT_KEY);
+    // Borra cualquier resto de la sesión Spotify (token viejo incluido):
+    // sin esto, tras añadir el usuario en User Management el navegador
+    // seguía reutilizando el token anterior y Spotify devolvía 403.
+    [SPOTIFY_ACCESS_TOKEN_KEY, SPOTIFY_REFRESH_TOKEN_KEY, SPOTIFY_EXPIRES_AT_KEY, 'code_verifier'].forEach((key) => {
+      window.localStorage.removeItem(key);
+      window.sessionStorage.removeItem(key);
+    });
+    if (playerRef.current) {
+      try { playerRef.current.disconnect(); } catch { /* player ya desconectado */ }
+      playerRef.current = null;
+    }
     setSpotifyToken(null);
     setSpotifyExpiresAt(null);
+    setDeviceId(null);
+    setPlayerLoading(false);
+    setPresetPlaylists([]);
+    setSelectedPresetId('');
   }, []);
 
   const resetPresenterState = useCallback(() => {
@@ -176,9 +188,10 @@ export default function PresenterDashboard() {
         return;
       }
     }
+    clearSpotifySession();
     resetPresenterState();
     navigate('/');
-  }, [navigate, resetPresenterState, roomId]);
+  }, [clearSpotifySession, navigate, resetPresenterState, roomId]);
 
   const refreshSpotifyToken = useCallback(async () => {
     const refreshToken = window.localStorage.getItem(SPOTIFY_REFRESH_TOKEN_KEY);
@@ -306,6 +319,9 @@ export default function PresenterDashboard() {
   }, [spotifyToken]);
 
   const handleSpotifyLogin = async () => {
+    // Primero borrar la sesión anterior; después guardar el nuevo
+    // code_verifier (clearSpotifySession también lo elimina).
+    clearSpotifySession();
     const codeVerifier  = generateRandomString(64);
     window.localStorage.setItem('code_verifier', codeVerifier);
     const hashed = await sha256(codeVerifier);
@@ -313,8 +329,6 @@ export default function PresenterDashboard() {
 
     const scope = 'streaming user-read-email user-read-private user-modify-playback-state playlist-read-private playlist-read-collaborative';
     const authUrl = new URL("https://accounts.spotify.com/authorize")
-
-    clearSpotifySession();
     
     authUrl.search = new URLSearchParams({
       response_type: 'code',
@@ -323,9 +337,18 @@ export default function PresenterDashboard() {
       code_challenge_method: 'S256',
       code_challenge: codeChallenge,
       redirect_uri: SPOTIFY_REDIRECT_URI,
+      // Fuerza la pantalla de autorización de Spotify: sin esto puede
+      // reutilizar la sesión anterior sin pedir confirmación de nuevo.
+      show_dialog: 'true',
     }).toString();
 
     window.location.href = authUrl.toString();
+  };
+
+  const handleDisconnectSpotify = () => {
+    clearSpotifySession();
+    setError(null);
+    setSpotifyWarning('Spotify desconectado. Vuelve a iniciar sesión para generar un token nuevo.');
   };
   // --------------------------------
 
@@ -577,6 +600,16 @@ export default function PresenterDashboard() {
         {playerLoading && <div style={{ color: '#1DB954', marginBottom: '1rem' }}>Initializing Spotify Web Player...</div>}
         {deviceId && <div style={{ color: '#1DB954', marginBottom: '1rem' }}>✓ Spotify Premium Player Ready!</div>}
         {error && <div style={{ color: '#ff4d4d', marginBottom: '1rem', padding: '10px', background: 'rgba(255,0,0,0.1)', borderRadius: '8px' }}>{error}</div>}
+        {spotifyToken && (
+          <div style={{ display: 'flex', gap: '10px', flexWrap: 'wrap', marginBottom: '1rem' }}>
+            <button type="button" onClick={handleSpotifyLogin} style={{ background: '#1DB954', padding: '8px 16px', fontSize: '0.85rem' }}>
+              Reconectar Spotify
+            </button>
+            <button type="button" className="secondary" onClick={handleDisconnectSpotify} style={{ padding: '8px 16px', fontSize: '0.85rem' }}>
+              Desconectar Spotify
+            </button>
+          </div>
+        )}
         
         <div style={{ marginBottom: '1rem' }}>
           <label style={{ display: 'block', margin: '1.5rem 0 0.5rem 0', color: 'var(--text-muted)' }}>
@@ -667,6 +700,12 @@ export default function PresenterDashboard() {
           Abandonar Partida
         </button>
         <h2 className="text-gradient">Detalles de la Sala</h2>
+        {spotifyToken && (
+          <div style={{ display: 'flex', gap: '10px', justifyContent: 'center', flexWrap: 'wrap', marginBottom: '1rem' }}>
+            <button type="button" onClick={handleSpotifyLogin} style={{ background: '#1DB954', padding: '8px 16px', fontSize: '0.85rem' }}>Reconectar Spotify</button>
+            <button type="button" className="secondary" onClick={handleDisconnectSpotify} style={{ padding: '8px 16px', fontSize: '0.85rem' }}>Desconectar Spotify</button>
+          </div>
+        )}
         {spotifyWarning && (
           <div style={{ marginBottom: '1rem', padding: '12px', borderRadius: '12px', background: 'rgba(250, 204, 21, 0.12)', color: '#fde68a' }}>
             {spotifyWarning}
