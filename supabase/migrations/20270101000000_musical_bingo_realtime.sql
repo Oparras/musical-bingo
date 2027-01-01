@@ -9,7 +9,23 @@
 -- Rooms are never destroyed by a disconnect. Only bingo_close_room marks a
 -- room CLOSED, and even then rows are kept so identities/cards survive.
 
-create extension if not exists pgcrypto;
+-- Supabase installs pgcrypto in the extensions schema. If it already exists
+-- in another schema, create extension if not exists is a no-op and digest()
+-- stays invisible to functions whose search_path is only public, so make
+-- sure the extension really lives in extensions.
+create schema if not exists extensions;
+create extension if not exists pgcrypto with schema extensions;
+do $$
+begin
+  if exists (
+    select 1 from pg_extension e
+    join pg_namespace n on n.oid = e.extnamespace
+    where e.extname = 'pgcrypto' and n.nspname <> 'extensions'
+  ) then
+    alter extension pgcrypto set schema extensions;
+  end if;
+end;
+$$;
 
 create table if not exists public.bingo_rooms (
   id text primary key check (id ~ '^[A-Z0-9]{4,6}$'),
@@ -128,15 +144,16 @@ create or replace function public.bingo_hash_secret(p_secret text)
 returns text
 language sql
 immutable
+set search_path = public, extensions
 as $$
-  select encode(digest(coalesce(p_secret, ''), 'sha256'), 'hex');
+  select encode(extensions.digest(coalesce(p_secret, ''), 'sha256'), 'hex');
 $$;
 
 create or replace function public.bingo_require_presenter(p_room_id text, p_secret text)
 returns public.bingo_rooms
 language plpgsql
 security definer
-set search_path = public
+set search_path = public, extensions
 as $$
 declare
   v_room public.bingo_rooms;
@@ -160,7 +177,7 @@ create or replace function public.bingo_require_player(
 returns public.bingo_players
 language plpgsql
 security definer
-set search_path = public
+set search_path = public, extensions
 as $$
 declare
   v_player public.bingo_players;
@@ -186,7 +203,7 @@ create or replace function public.bingo_create_room(
 returns public.bingo_rooms
 language plpgsql
 security definer
-set search_path = public
+set search_path = public, extensions
 as $$
 declare
   v_alphabet constant text := 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
@@ -227,7 +244,7 @@ create or replace function public.bingo_verify_presenter(p_room_id text, p_prese
 returns boolean
 language plpgsql
 security definer
-set search_path = public
+set search_path = public, extensions
 as $$
 begin
   perform public.bingo_require_presenter(p_room_id, p_presenter_secret);
@@ -244,7 +261,7 @@ create or replace function public.bingo_join_room(
 returns jsonb
 language plpgsql
 security definer
-set search_path = public
+set search_path = public, extensions
 as $$
 declare
   v_room public.bingo_rooms;
@@ -303,7 +320,7 @@ create or replace function public.bingo_touch_player(
 returns public.bingo_players
 language plpgsql
 security definer
-set search_path = public
+set search_path = public, extensions
 as $$
 declare
   v_player public.bingo_players;
@@ -338,7 +355,7 @@ create or replace function public.bingo_update_marks(
 returns public.bingo_players
 language plpgsql
 security definer
-set search_path = public
+set search_path = public, extensions
 as $$
 declare
   v_player public.bingo_players;
@@ -362,7 +379,7 @@ create or replace function public.bingo_start_game(
 returns public.bingo_rooms
 language plpgsql
 security definer
-set search_path = public
+set search_path = public, extensions
 as $$
 declare
   v_room public.bingo_rooms;
@@ -442,7 +459,7 @@ create or replace function public.bingo_play_next_song(
 returns public.bingo_rooms
 language plpgsql
 security definer
-set search_path = public
+set search_path = public, extensions
 as $$
 declare
   v_room public.bingo_rooms;
@@ -477,7 +494,7 @@ create or replace function public.bingo_set_hide_song_info(
 returns public.bingo_rooms
 language plpgsql
 security definer
-set search_path = public
+set search_path = public, extensions
 as $$
 declare
   v_room public.bingo_rooms;
@@ -494,7 +511,7 @@ create or replace function public.bingo_close_room(p_room_id text, p_presenter_s
 returns public.bingo_rooms
 language plpgsql
 security definer
-set search_path = public
+set search_path = public, extensions
 as $$
 declare
   v_room public.bingo_rooms;
@@ -518,7 +535,7 @@ create or replace function public.bingo_claim_win(
 returns jsonb
 language plpgsql
 security definer
-set search_path = public
+set search_path = public, extensions
 as $$
 declare
   v_room public.bingo_rooms;
@@ -667,3 +684,6 @@ comment on table public.bingo_rooms is
   'Musical Bingo rooms. Public SELECT for Realtime; writes only via bingo_* RPCs. Disconnects never delete a room.';
 comment on table public.bingo_players is
   'Musical Bingo players, cards and marks. Public SELECT for Realtime; writes only via bingo_* RPCs.';
+
+-- Make PostgREST pick up the bingo_* RPCs immediately.
+notify pgrst, 'reload schema';
