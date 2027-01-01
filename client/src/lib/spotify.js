@@ -1,6 +1,14 @@
 // Spotify is called directly from the presenter's browser with their own
 // PKCE user token. No backend (and no client secret) is needed to read a
 // playlist or to control playback.
+//
+// February 2026 Web API migration (Development Mode apps): the old
+// GET /playlists/{id}/tracks endpoint was removed and returns 403; use
+// GET /playlists/{id}/items instead. Playlist responses renamed
+// tracks -> items and each entry's track -> item. The parsers below accept
+// both shapes so the app also keeps working against older/extended-quota
+// responses. Presets are the same nine playlists that main served from
+// server/presetPlaylists.js.
 export const PRESET_PLAYLISTS = [
   { id: '5AQHRckXXrMmXj8n8uMMbp', url: 'https://open.spotify.com/playlist/5AQHRckXXrMmXj8n8uMMbp' },
   { id: '4wF9NnLtPBRWQAmlGEWprp', url: 'https://open.spotify.com/playlist/4wF9NnLtPBRWQAmlGEWprp' },
@@ -24,11 +32,50 @@ function mapTrack(track) {
   };
 }
 
+// Turn a Spotify error response into a message the presenter can act on.
+// The raw status/detail is kept so a 403 is diagnosable from a screenshot:
+// a non-allowlisted user, a playlist the account cannot read (private,
+// Spotify-owned/editorial) and a removed endpoint all surface as 403.
+export function spotifyErrorMessage(status, data) {
+  const detail =
+    data?.error?.message ||
+    data?.error_description ||
+    (typeof data?.error === 'string' ? data.error : null) ||
+    data?.message ||
+    null;
+  const base = detail
+    ? `Spotify respondió ${status}: ${detail}`
+    : `Spotify respondió ${status}`;
+  if (status === 403) {
+    return (
+      `${base}. Revisa que la cuenta Spotify conectada sea la dueña de la app ` +
+      'o esté añadida en Spotify Dashboard > tu app > Settings > User Management ' +
+      '(nombre y email exactos de esa cuenta), y que la playlist sea tuya, ' +
+      'colaborativa o pública accesible (las playlists de Spotify/editoriales ' +
+      'no se pueden leer con una app en modo desarrollo).'
+    );
+  }
+  if (status === 401) {
+    return `${base}. La sesión de Spotify ha caducado: vuelve a iniciar sesión.`;
+  }
+  if (status === 404) {
+    return `${base}. Playlist no encontrada o no accesible para esta cuenta.`;
+  }
+  return base;
+}
+
 async function spotifyFetch(token, url) {
   const response = await fetch(url, { headers: { Authorization: `Bearer ${token}` } });
-  const data = await response.json().catch(() => ({}));
+  const text = await response.text().catch(() => '');
+  let data = {};
+  try {
+    data = text ? JSON.parse(text) : {};
+  } catch {
+    data = text ? { message: text.slice(0, 200) } : {};
+  }
   if (!response.ok) {
-    throw new Error(data?.error?.message || `Spotify respondió ${response.status}`);
+    console.error('Spotify API error', response.status, url.split('?')[0], data);
+    throw new Error(spotifyErrorMessage(response.status, data));
   }
   return data;
 }
@@ -42,13 +89,21 @@ export async function fetchPlaylist(token, playlistId) {
 
   const tracks = [];
   let nextUrl =
-    `https://api.spotify.com/v1/playlists/${playlistId}/tracks?limit=100` +
-    '&fields=items(track(id,name,artists,preview_url,album(images),uri)),next';
+    `https://api.spotify.com/v1/playlists/${playlistId}/items?limit=100` +
+    '&fields=items(item(id,name,artists,preview_url,album(images),uri,type,is_local)),next';
   while (nextUrl) {
     const page = await spotifyFetch(token, nextUrl);
     (page.items || [])
-      .map((item) => item.track)
-      .filter((track) => track && track.id)
+      // Feb 2026 shape: entry.item; older shape: entry.track.
+      .map((entry) => entry?.item || entry?.track)
+      .filter(
+        (track) =>
+          track &&
+          track.id &&
+          !track.is_local &&
+          (track.type === 'track' || !track.type) &&
+          track.uri?.startsWith('spotify:track:')
+      )
       .forEach((track) => tracks.push(mapTrack(track)));
     nextUrl = page.next;
   }
@@ -56,24 +111,41 @@ export async function fetchPlaylist(token, playlistId) {
   return { name: meta.name, images: meta.images || [], tracks };
 }
 
+// Returns { playlists, error }. Cards are always returned for every preset
+// (with fallback metadata if Spotify rejects that one) so the grid never
+// silently disappears; error carries the first failure detail, if any.
 export async function fetchPresetPlaylists(token) {
-  if (!token) return [];
+  if (!token) return { playlists: [], error: null };
   const results = await Promise.allSettled(
     PRESET_PLAYLISTS.map(async (preset) => {
       const meta = await spotifyFetch(
         token,
-        `https://api.spotify.com/v1/playlists/${preset.id}?fields=name,images,tracks(total)`
+        `https://api.spotify.com/v1/playlists/${preset.id}?fields=name,images,items(total)`
       );
       return {
         id: preset.id,
         url: preset.url,
         name: meta.name || 'Playlist',
         image: meta.images?.[0]?.url || null,
-        trackCount: meta.tracks?.total ?? 0,
+        // Feb 2026 shape: items.total; older shape: tracks.total.
+        trackCount: meta.items?.total ?? meta.tracks?.total ?? 0,
       };
     })
   );
-  return results.filter((r) => r.status === 'fulfilled').map((r) => r.value);
+  let firstError = null;
+  const playlists = results.map((result, index) => {
+    if (result.status === 'fulfilled') return result.value;
+    firstError = firstError || result.reason;
+    console.error('Preset playlist load error:', PRESET_PLAYLISTS[index].id, result.reason);
+    return {
+      id: PRESET_PLAYLISTS[index].id,
+      url: PRESET_PLAYLISTS[index].url,
+      name: `Playlist predefinida ${index + 1}`,
+      image: null,
+      trackCount: 0,
+    };
+  });
+  return { playlists, error: firstError ? firstError.message : null };
 }
 
 export async function playTrack(token, deviceId, uri) {
@@ -87,6 +159,6 @@ export async function playTrack(token, deviceId, uri) {
   });
   if (!response.ok && response.status !== 204) {
     const data = await response.json().catch(() => ({}));
-    throw new Error(data?.error?.message || `Spotify no pudo reproducir (${response.status})`);
+    throw new Error(spotifyErrorMessage(response.status, data));
   }
 }

@@ -289,10 +289,14 @@ export default function PresenterDashboard() {
     const loadPresetPlaylists = async () => {
       setPresetLoading(true);
       try {
-        setPresetPlaylists(await fetchPresetPlaylists(spotifyToken));
+        const { playlists, error: presetError } = await fetchPresetPlaylists(spotifyToken);
+        setPresetPlaylists(playlists);
+        if (presetError) {
+          setError((currentError) => currentError || presetError);
+        }
       } catch (err) {
         console.error('Preset playlists load error:', err);
-        setError((currentError) => currentError || 'No se pudieron cargar las playlists predefinidas.');
+        setError((currentError) => currentError || err.message || 'No se pudieron cargar las playlists predefinidas.');
       } finally {
         setPresetLoading(false);
       }
